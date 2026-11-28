@@ -477,8 +477,8 @@ function seedFromQuery() {
   const seat = Number(q.get('seat') ?? 0);
   if (seat >= 0 && seat <= 3) state.humanSeat = seat;
   state.humanMask = 1 << state.humanSeat;
-  const level = Number(q.get('level') ?? 2);
-  state.level = level === 0 || level === 1 ? level : 2;
+  const level = Number(q.get('level') ?? 3);
+  state.level = level === 0 || level === 1 || level === 3 ? level : 2;
   // 实验开关（只走查询参数，不进设置面板）：?theme=1 用主题 SVG 牌面；?hand=fan 手牌横排紧叠
   state.themeSkin = q.get('theme') === '1';
   // 主题牌面只能配横排：44×62 的纵列叠放会把整张牌缩到角标只有 5px（已截图验证糊成白带）。

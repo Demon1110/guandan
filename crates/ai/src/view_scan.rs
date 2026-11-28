@@ -167,6 +167,35 @@ fn parse_u16_list_checked(bytes: &[u8]) -> (Vec<u16>, bool) {
     (out, closed)
 }
 
+/// `round.level`：本局级牌档位下标（0..12 = 2..A），即 `levels[attackingTeam]` 的值。
+/// 用于 L3 按引擎合成牌力记牌、识别红桃级牌（百搭）。无级牌态时该键不出现 → None。
+pub fn round_level(view: &[u8]) -> Option<u8> {
+    let needle = b"\"round.level\":";
+    let start = view.windows(needle.len()).position(|w| w == needle)? + needle.len();
+    let mut end = start;
+    while end < view.len() && view[end].is_ascii_digit() {
+        end += 1;
+    }
+    if end == start {
+        return None;
+    }
+    std::str::from_utf8(&view[start..end]).ok()?.parse().ok()
+}
+
+/// `round.attackingTeam`：本局打级队队序号（0/1）。无级牌态时该键不出现 → None。
+pub fn attacking_team(view: &[u8]) -> Option<u8> {
+    let needle = b"\"round.attackingTeam\":";
+    let start = view.windows(needle.len()).position(|w| w == needle)? + needle.len();
+    let mut end = start;
+    while end < view.len() && view[end].is_ascii_digit() {
+        end += 1;
+    }
+    if end == start {
+        return None;
+    }
+    std::str::from_utf8(&view[start..end]).ok()?.parse().ok()
+}
+
 /// 本座位当前是否「跟牌」（要压过别人的牌）。
 ///
 /// 关键口径：**回合被全员过牌清空后，引擎把出牌权交回最后出牌人，`lastPlay` 仍保留**

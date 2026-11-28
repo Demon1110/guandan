@@ -16,6 +16,7 @@
 pub mod l0;
 pub mod l1;
 pub mod l2;
+pub mod l3;
 pub mod plan;
 pub mod shape;
 pub mod view_scan;
@@ -23,3 +24,4 @@ pub mod view_scan;
 pub use l0::L0Bot;
 pub use l1::L1Bot;
 pub use l2::L2Bot;
+pub use l3::L3Bot;

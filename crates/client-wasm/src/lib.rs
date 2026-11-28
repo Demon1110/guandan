@@ -779,6 +779,7 @@ fn make_bot(level: u8) -> Box<dyn gf_table_runtime::BotPolicy> {
     match level {
         0 => Box::new(gf_ai::L0Bot),
         1 => Box::new(gf_ai::L1Bot),
+        3 => Box::new(gf_ai::L3Bot::new()),
         _ => Box::new(gf_ai::L2Bot),
     }
 }

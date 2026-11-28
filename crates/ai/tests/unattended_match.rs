@@ -5,7 +5,7 @@
 //! - `l2_*`：AI-L2 的记牌（留控制牌）与炸弹时机（按手上的炸弹数定门槛）；
 //! - `four_l2_bots_*`：四 bot 全程无人值守两局，且不得出现非法动作退化。
 
-use gf_ai::{L0Bot, L1Bot, L2Bot};
+use gf_ai::{L0Bot, L1Bot, L2Bot, L3Bot};
 use gf_engine::contract::Action;
 use gf_table_runtime::{BotContext, BotPolicy, Room, RoomConfig, StepOutcome};
 
@@ -244,6 +244,39 @@ fn four_l2_bots_play_two_rounds_unattended() {
         .filter(|a| a.reason == gf_table_runtime::AutoReason::BotIllegal)
         .count();
     assert_eq!(illegal, 0, "L2 不应出现非法动作退化");
+
+    room.next_round(1_000_000).expect("再来一局失败");
+    let (second, _) = drive_round(&mut room, 1_001_000);
+    assert_eq!(second.round_no, 2);
+    assert_eq!(
+        room.replay_hash().expect("跨局重放失败"),
+        room.state_hash().expect("哈希失败")
+    );
+}
+
+#[test]
+fn four_l3_bots_play_two_rounds_unattended() {
+    let mut room = Room::new(RoomConfig::all_bots("match-ai-l3", 0x51ED_A101)).expect("建桌失败");
+    for seat in 0..4u8 {
+        room.attach_bot(seat, Box::new(L3Bot::new())).expect("挂 bot 失败");
+    }
+    room.start(0).expect("发牌失败");
+
+    let (first, actions) = drive_round(&mut room, 1000);
+    assert!(actions > 50, "一局动作数太少：{actions}");
+    assert_eq!(first.ranks.len(), 4);
+    assert!(first.winner_team.is_some());
+    // 有状态 L3 的公开牌记忆不得破坏回放自证。
+    assert_eq!(
+        room.replay_hash().expect("重放失败"),
+        room.state_hash().expect("哈希失败")
+    );
+    let illegal = room
+        .auto_actions()
+        .iter()
+        .filter(|a| a.reason == gf_table_runtime::AutoReason::BotIllegal)
+        .count();
+    assert_eq!(illegal, 0, "L3 不应出现非法动作退化");
 
     room.next_round(1_000_000).expect("再来一局失败");
     let (second, _) = drive_round(&mut room, 1_001_000);

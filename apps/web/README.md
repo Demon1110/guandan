@@ -2,7 +2,9 @@
 
 浏览器里直接跑 `gf-table-runtime` 的房间主干：大厅开局 → 牌桌行动（含计时与托管）→
 本局结算 → 手动「再来一局」；每局续发后先走进贡 / 还贡，再进入出牌。人类座位可在大厅选（默认座位 0），其余座位挂 bot，
-档位可选 AI-L0 / L1 / L2（默认 L2，只读 `view(seat)` + 本座位合法集 + 搭档状态）。
+档位可选 AI-L0 / L1 / L2 / L3（默认 L3，只读 `view(seat)` + 本座位合法集 + 搭档状态）。
+L3 在 L1 取舍之上补两块：按引擎合成牌力记牌（级牌升到 A 上、百搭计入，修掉 L2「级牌当小牌」的盲点）、
+队友配合（搭档控制牌/报牌更少时让牌权，自己残局且搭档牌厚时反压冲线）。
 bot 出牌按 `recommend` 的最优整手拆分走：领出先出牌力最小的那一组（散张参与比较），
 跟牌避开「只取了某组一部分牌」的候选——不把对子拆成单张零着打。
 
@@ -136,7 +138,7 @@ IndexedDB 库 `guandan-m1`：
 | 导出 | 说明 |
 |---|---|
 | `gf_room_new(seed_hi, seed_lo, human_mask)` | 建桌，bot 固定 L2（兼容旧页面/脚本） |
-| `gf_room_new_level(seed_hi, seed_lo, human_mask, bot_level)` | 建桌，`bot_level` 0/1/2 → L0/L1/L2 |
+| `gf_room_new_level(seed_hi, seed_lo, human_mask, bot_level)` | 建桌，`bot_level` 0/1/2/3 → L0/L1/L2/L3 |
 | `gf_room_start / step / submit / replay_action / next_round / resume_window` | 房间推进；`submit` 的 `is_pass`：`0` 出牌、`1` 过牌、`2` 还贡（`cards` 传一张） |
 | `gf_room_view / hash / meta / seats / last_record` | 视图与自证 |
 | `gf_room_legal` | 当前行动座位的合法动作集（`[{"pass":false,"patternId":"bomb-4","cards":[…]}]`，Pass 项只含 `pass:true`），`patternId` 走 `preview_play` 得出；`tribute` 相位返回 `{"pass":false,"tributeReturn":true,"cards":[card]}`；「提示」与「组牌建议」按它选牌 |

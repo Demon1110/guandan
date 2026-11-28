@@ -121,6 +121,86 @@ pub fn is_controller(discarded: &[u16], hand: &[u16], action: &Action) -> bool {
     remaining_bigger(discarded, hand, top_rank_of(action)) == 0
 }
 
+// ---------------- L3 记牌升级：按引擎合成牌力（levelInsert=above-A） ----------------
+
+/// 单张牌的「合成点数位」：复现引擎 `RankContext.rank_key` 的 above-A 口径。
+///
+/// 自然序 0..12 = 2..A，小王 13、大王 14。`round.level` 是级牌点数下标：
+/// 级牌从序列中移除后插到 A 之后、小王之前，于是合成位变成 13，小王 14、大王 15。
+/// 例：打 7（level=5）时，7 的合成位=13（比 A 大、比王小），其余点数顺延。
+/// level=None（score-only / 无级牌态）时退回自然位。
+///
+/// 这是 AI 侧从公开 view 复现的**排序键**，只用于记牌/控制牌判断的强弱比较，
+/// 不参与合法性与压牌判定（那由引擎权威负责）。
+pub fn synth_rank(rank: u16, level: Option<u8>) -> u16 {
+    let joker_small = 13u16;
+    if rank >= joker_small {
+        // 王：自然位 +1（级牌插在王之前占了一位）。
+        return rank + 1;
+    }
+    match level {
+        None => rank + 1,                             // 无级牌：rank_key = 自然位 +1
+        Some(lv) if rank == lv as u16 => joker_small, // 级牌升到 A 之后（位=13）
+        Some(lv) if rank > lv as u16 => rank,          // 比级牌大的普通牌位不变
+        Some(_) => rank + 1,                          // 比级牌小的被级牌挤后一位
+    }
+}
+
+/// 动作顶牌的合成点数位。
+fn synth_top_of(action: &Action, level: Option<u8>) -> u16 {
+    cards_of(action)
+        .iter()
+        .copied()
+        .map(|c| synth_rank(rank_of(c), level))
+        .max()
+        .unwrap_or(0)
+}
+
+/// L3 记牌：估算「除自己外，场上还剩多少张合成位比 threshold 大的牌」。
+///
+/// 与 [`remaining_bigger`] 的关键差别：
+/// - 按**合成位**比较，级牌/王按提升后的位置算（修掉"级牌当小牌"的盲点）；
+/// - 每种点数的总张数按 8 张、王各 2 张，扣除公共弃牌与自己手牌；
+/// - 红桃级牌（百搭）按自身点数已计入 `discard`/`hand` 的统计，不额外虚构补位——
+///   补位能力只在 L3 的炸弹/控制判断里以"保守留一手"体现。
+pub fn remaining_bigger_synth(
+    discarded: &[u16],
+    hand: &[u16],
+    threshold: u16,
+    level: Option<u8>,
+) -> usize {
+    let dealt = dealt_rank_counts(discarded);
+    let own = {
+        let mut c = [0u16; 15];
+        for &card in hand {
+            c[rank_of(card) as usize] += 1;
+        }
+        c
+    };
+    let mut remain = 0usize;
+    for r in 0u16..=14u16 {
+        if synth_rank(r, level) <= threshold {
+            continue;
+        }
+        let total = total_of_rank(r);
+        remain += total.saturating_sub(dealt[r as usize] as usize + own[r as usize] as usize);
+    }
+    remain
+}
+
+/// L3 控制牌判断：这条动作出手后，按合成牌力是否「无人能压」。
+pub fn is_controller_synth(
+    discarded: &[u16],
+    hand: &[u16],
+    action: &Action,
+    level: Option<u8>,
+) -> bool {
+    if cards_of(action).is_empty() {
+        return false;
+    }
+    remaining_bigger_synth(discarded, hand, synth_top_of(action, level), level) == 0
+}
+
 /// 手牌里的炸弹个数（按点数 ≥4 张计，四王另算）。用于 AI-L2 的炸弹时机判断。
 pub fn bomb_count_in_hand(hand: &[u16]) -> usize {
     if hand.is_empty() {
