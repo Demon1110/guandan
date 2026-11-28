@@ -85,7 +85,7 @@ function cstr(ptr) {
 
 | 名称 | 取值 | 用途 |
 |---|---|---|
-| `bot_level` | 0/1/2/3 | `gf_room_new_level` 第 4 参，选 AI-L0/L1/L2/L3（L3=合成牌力记牌+队友配合）；**web 里变量名叫 `level` 或 `state.level`，但它其实是 bot 档位，不是级牌** |
+| `bot_level` | 0/1/2/3/4 | `gf_room_new_level` 第 4 参，选 AI-L0/L1/L2/L3/L4（L3=合成牌力记牌+队友配合，L4=加残局精确搜索）；**web 里变量名叫 `level` 或 `state.level`，但它其实是 bot 档位，不是级牌** |
 | 级牌下标 `level_rank`（展示排序） | 0..12（2..A），-1=无 | `gf_display_order` 入参，标记红配（红桃级牌）用于补位 |
 | `Rank` 编号（主题渲染） | 1=A、2=2…13=K，0=无级牌 | `gf_theme_card` 的 `level_rank` 入参 |
 
@@ -132,7 +132,9 @@ function cstr(ptr) {
 | `gf_l2_probe` / `gf_l0_probe` | JSON | bot 决策自证（仅当前行动座位） |
 | `gf_display_order(ptr,len,pat_ptr,pat_len,level_rank)` | `{"cards":[...]}` | 出牌展示排序（§10），纯函数不碰房间 |
 
-5.5 **bot 档位**（`gf_room_new_level` 第 4 参）：0=L0（合法集取最小牌）、1=L1（跟牌+留牌+基础配合）、2=L2（L1+按自然点数记牌与炸弹时机）、3=L3（L1+按**引擎合成牌力**记牌 + 队友配合：搭档控制牌/报牌更少让牌权、残局反压冲线）。bot 决策只读 `view(seat)` + 合法集 + `BotContext(partner/partner_hand/own_hand)` + `HandPlan`，不读 `State`、不看他人手牌（信息隔离红线）。档位在发牌时绑定，开局后锁定。
+5.5 **bot 档位**（`gf_room_new_level` 第 4 参）：0=L0（合法集取最小牌）、1=L1（跟牌+留牌+基础配合）、2=L2（L1+按自然点数记牌与炸弹时机）、3=L3（L1+按**引擎合成牌力**记牌 + 队友配合：搭档控制牌/报牌更少让牌权、残局反压冲线）、4=L4（L3+**残局精确搜索**）。bot 决策只读 `view(seat)` + 合法集 + `BotContext(partner/partner_hand/own_hand)` + `HandPlan`，不读 `State`、不看他人手牌（信息隔离红线）。档位在发牌时绑定，开局后锁定。
+
+5.5.1 **残局搜索（L4）口径**：各家手牌 ≤12 张启用；未见牌 = 全牌 − 弃牌堆 − 自己手牌，按各座剩余张数做确定性伪随机采样（4 副）；每副假想局跑完美信息 minimax（深度 5、节点预算 8000），按期望名次选动作。牌型/压制判定统一走 `gf_engine::endgame::PatternJudge`（复用 recognize/beats，不另写规则）。不进 `stateHash`、不改存档，同输入同输出。默认约 37ms/手（release），可在 `SearchConfig` 调算力档。
 
 5.6 **主题**：`gf_theme_load` / `gf_theme_load_verified(pack,pub)` / `gf_theme_card(code,level_rank,pct)` / `gf_theme_preview` / `gf_theme_back` / `gf_theme_unload`。生产用 `*_verified` 强制验签（见 §9.1）。
 

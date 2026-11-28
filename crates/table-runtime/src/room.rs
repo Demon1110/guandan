@@ -27,6 +27,31 @@ const CLASSIC_RULESET_YAML: &str =
 /// 规则集版本身份串缺省值（`RuleSetBody` 无版本字段，房间创建时锁定一份）。
 pub const DEFAULT_RULESET_VERSION: &str = "guandan-classic-1.0.0";
 
+/// 用内嵌的经典夹具构造残局判定器（供 AI 在假想局面里做口径唯一的牌型/压制判定）。
+/// `level_rank` 为级牌在 deck.ranks 的下标（0..=12 = 2..A）；None = 无级牌态。
+/// 判定口径与本房间在线判定共用同一份规则集与合成阶梯。
+///
+/// 判定器按级牌（14 种）**懒加载缓存**：规则集解析是重活，残局搜索每步都要判定，
+/// 不能每次重新解析 YAML。返回静态引用，调用方零构造成本。
+pub fn classic_judge(level_rank: Option<u8>) -> &'static gf_engine::endgame::PatternJudge {
+    static JUDGES: std::sync::OnceLock<Box<[gf_engine::endgame::PatternJudge; 14]>> =
+        std::sync::OnceLock::new();
+    let judges = JUDGES.get_or_init(|| {
+        use gf_engine::endgame::PatternJudge;
+        let base = || from_yaml(CLASSIC_RULESET_YAML).expect("内嵌经典规则集解析失败");
+        // 下标 0..12 = 级牌 2..A，下标 13 = 无级牌态。用 array::from_fn 避免 try_into 的 Debug 约束。
+        Box::new(std::array::from_fn(|i| {
+            if i < 13 {
+                PatternJudge::new(base(), Some(i as u8))
+            } else {
+                PatternJudge::new(base(), None)
+            }
+        }))
+    });
+    let idx = level_rank.map_or(13usize, |v| (v as usize).min(12));
+    &judges[idx]
+}
+
 /// 动作窗口缺省值（规则集未声明 `timing` 时）：出牌 30s、断线宽限 40s、全离线 120s。
 pub const DEFAULT_TURN_MS: u64 = 30_000;
 pub const DEFAULT_GRACE_MS: u64 = 40_000;

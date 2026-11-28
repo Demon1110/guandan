@@ -92,7 +92,7 @@ export async function setupUI({ wasm, game, skin, scene, store, onStart }) {
   // ---- 开局弹框 ----
   const startOverlay = $('start-overlay');
   const startMode = bindChoices('start-mode', 'new');
-  const startBot = bindChoices('start-bot', replay?.meta?.botLevel ?? 3);
+  const startBot = bindChoices('start-bot', replay?.meta?.botLevel ?? 4);
   const continueBtn = $('continue-btn');
   continueBtn.disabled = !replay;
   const note = $('save-note');

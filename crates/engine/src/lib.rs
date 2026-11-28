@@ -10,6 +10,7 @@
 
 pub mod cases;
 pub mod contract;
+pub mod endgame;
 pub mod engine;
 pub mod hash;
 pub mod patterns;
