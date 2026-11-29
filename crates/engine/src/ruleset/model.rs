@@ -823,15 +823,21 @@ impl Default for RecommendWeights {
     }
 }
 
-/// `ai.recommend.mode`（§5.11 第三十七次变更）：`least-hands` 先比手数、
-/// `weighted` 先比分数；省略 = `weighted`。未知取值在反序列化期拒绝。
+/// `ai.recommend.mode`：三种择优口径。
+/// - `least-hands`：先比手数、再比分数；
+/// - `weighted`：先比分数、再比手数；
+/// - `preserve-bomb`（默认）：能一把走完绝对优先，其次保留炸弹数多优先，
+///   再比手数少、分数高。避免拆分算法把炸弹拆去凑顺子/同花顺。
+/// 未知取值在反序列化期拒绝。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Default)]
 pub enum RecommendMode {
     #[serde(rename = "least-hands")]
     LeastHands,
     #[serde(rename = "weighted")]
-    #[default]
     Weighted,
+    #[serde(rename = "preserve-bomb")]
+    #[default]
+    PreserveBomb,
 }
 
 /// `ai.recommend`：组牌推荐开关、模式与权重（§5.11「组牌推荐」段）。

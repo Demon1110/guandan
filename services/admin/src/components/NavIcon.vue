@@ -21,6 +21,11 @@ defineProps<{ name: string }>();
       <circle cx="15" cy="12" r="2.2" />
       <circle cx="7" cy="17.5" r="2.2" />
     </template>
+    <template v-else-if="name === 'rules'">
+      <path d="M5 4.5h11l3 3v12H5z" />
+      <path d="M9 9h6M9 12.5h6M9 16h3.5" />
+      <path d="M17.5 18.5l1.6 1.6 3-3" />
+    </template>
     <template v-else-if="name === 'matches'">
       <path d="M6 4.5h9l3.5 3.5v11.5H6z" />
       <path d="M9 9.5h6M9 13h6M9 16.5h3.5" />

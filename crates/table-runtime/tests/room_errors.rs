@@ -47,6 +47,37 @@ fn human_room(seed: u64) -> Room {
     .expect("建桌失败")
 }
 
+const CUSTOM_RULESET: &str =
+    include_str!("../../engine/tests/fixtures/guandan-classic/ruleset.yaml");
+
+#[test]
+fn custom_ruleset_locks_version_and_rejects_bad_yaml() {
+    let room = Room::new_with_ruleset_yaml(
+        RoomConfig {
+            match_id: "match-custom".to_owned(),
+            ruleset_version: String::new(),
+            seed: 7,
+            players: vec![PlayerKind::Human; 4],
+        },
+        CUSTOM_RULESET,
+        "canary-2026.11.28",
+    )
+    .expect("自定义规则集建桌失败");
+    assert_eq!(room.ruleset_version(), "canary-2026.11.28");
+
+    let err = Room::new_with_ruleset_yaml(
+        RoomConfig {
+            match_id: "match-custom-bad".to_owned(),
+            ruleset_version: String::new(),
+            seed: 8,
+            players: vec![PlayerKind::Human; 4],
+        },
+        "rulesetId: [oops",
+        "bad-1",
+    );
+    assert!(err.is_err(), "非法规则集必须拒绝建桌，不能回落经典");
+}
+
 fn bot_room(seed: u64) -> Room {
     let mut room = Room::new(RoomConfig::all_bots("match-errors-bot", seed)).expect("建桌失败");
     for seat in 0..4u8 {

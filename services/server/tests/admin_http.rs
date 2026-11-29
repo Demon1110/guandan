@@ -3,6 +3,7 @@
 //! 不依赖 PG：用户列表走 `Auth` 内存档案，配置走 `AdminState` 热缓存。
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
@@ -375,3 +376,204 @@ async fn admin_game_setting_validates_and_gates_room_create() {
     assert_eq!(status, StatusCode::FORBIDDEN);
     assert_eq!(body["reason"], "GAME_MODE_DISABLED");
 }
+
+const CLASSIC_RULESET: &str =
+    include_str!("../../../crates/engine/tests/fixtures/guandan-classic/ruleset.yaml");
+
+#[tokio::test]
+async fn ruleset_registry_gates_canary_and_blocks_bad_yaml() {
+    let app = make_app(ADMIN_TOKEN);
+
+    // 无令牌不能看注册表。
+    let (status, body) = call(&app, "GET", "/api/admin/rulesets", None, None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+
+    // 解析失败直接 400，不落注册表。
+    let (status, body) = admin(
+        &app,
+        "POST",
+        "/api/admin/rulesets",
+        Some(json!({"version": "bad-yaml", "sourceYaml": "rulesetId: [oops"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["reason"], "RULE_YAML_INVALID");
+
+    // 结构合法但 L1 不过：422，且带 findings。
+    let broken = CLASSIC_RULESET.replace("deck: { copies: 2", "deck: { copies: 0");
+    let (status, body) = admin(
+        &app,
+        "POST",
+        "/api/admin/rulesets",
+        Some(json!({"version": "bad-deck", "sourceYaml": broken})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body["reason"], "RULE_VALIDATION_FAILED");
+    assert!(body["validation"]["findings"].as_array().is_some_and(|v| !v.is_empty()));
+
+    // 经典规则集通过 L1/L2 注册，但还不能灰度。
+    let (status, body) = admin(
+        &app,
+        "POST",
+        "/api/admin/rulesets",
+        Some(json!({"version": "test-2026.11.28", "sourceYaml": CLASSIC_RULESET})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["rule"]["status"], "draft");
+    assert_eq!(body["rule"]["validation"]["ok"], true);
+    assert_eq!(body["rule"]["validation"]["canaryEligible"], false);
+
+    // 重复版本号拒绝覆盖。
+    let (status, body) = admin(
+        &app,
+        "POST",
+        "/api/admin/rulesets",
+        Some(json!({"version": "test-2026.11.28", "sourceYaml": CLASSIC_RULESET})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(body["reason"], "RULE_VERSION_EXISTS");
+
+    // 未跑 L1–L4 不能灰度；没有全量版本也不能回滚。
+    let (status, body) = admin(
+        &app,
+        "POST",
+        "/api/admin/rulesets/test-2026.11.28/canary",
+        Some(json!({"percent": 10})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(body["reason"], "RULE_GATE_NOT_PASSED");
+
+    let (status, body) = admin(&app, "POST", "/api/admin/rulesets/rollback", None).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(body["reason"], "NOTHING_TO_ROLLBACK");
+
+    let (status, body) = admin(&app, "GET", "/api/admin/rulesets", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["items"].as_array().map(Vec::len), Some(1));
+    assert_eq!(body["activeFullVersion"], "guandan-classic-1.0.0");
+    assert_eq!(body["deploy"]["fullVersion"], Value::Null);
+}
+
+#[tokio::test]
+async fn ruleset_dry_run_then_canary_promote_and_rollback() {
+    let app = make_app(ADMIN_TOKEN);
+    let (status, body) = admin(
+        &app,
+        "POST",
+        "/api/admin/rulesets",
+        Some(json!({"version": "lifecycle-1", "sourceYaml": CLASSIC_RULESET})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    // L1–L4 全跑：经典规则集应过黄金回归，拿到灰度资格。任务异步执行，轮询到完成为止。
+    let (status, body) = admin(
+        &app,
+        "POST",
+        "/api/admin/rulesets/lifecycle-1/dry-run",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let job_id = body["job"]["jobId"].as_str().expect("缺少 jobId").to_owned();
+    assert_eq!(body["job"]["status"], "running");
+
+    let mut job = body["job"].clone();
+    for _ in 0..120 {
+        if job["status"] != "running" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let (status, body) = admin(
+            &app,
+            "GET",
+            &format!("/api/admin/rulesets/dry-runs/{job_id}"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        job = body["job"].clone();
+    }
+    assert_eq!(job["status"], "done", "{job}");
+    assert_eq!(job["validation"]["canaryEligible"], true, "{job}");
+    assert_eq!(
+        job["validation"]["ranLevels"]
+            .as_array()
+            .map(|items| items.len()),
+        Some(4)
+    );
+
+    let (status, body) = admin(
+        &app,
+        "POST",
+        "/api/admin/rulesets/lifecycle-1/canary",
+        Some(json!({"percent": 10})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["deploy"]["canaryVersion"], "lifecycle-1");
+    assert_eq!(body["deploy"]["canaryPercent"], 10);
+
+    // 灰度命中：首个新建房间锁定灰度版本，而不是只改后台标签。
+    let room = app
+        .create_room("ruleset-room-canary")
+        .await
+        .expect("灰度建房失败");
+    assert_eq!(room.locked_ruleset_version(), "lifecycle-1");
+
+    let (status, body) = admin(
+        &app,
+        "POST",
+        "/api/admin/rulesets/lifecycle-1/promote",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["deploy"]["fullVersion"], "lifecycle-1");
+    assert_eq!(body["deploy"]["canaryVersion"], Value::Null);
+    assert_eq!(body["deploy"]["previousFull"], Value::Null);
+
+    let (status, body) = admin(&app, "POST", "/api/admin/rulesets/rollback", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["deploy"]["fullVersion"], Value::Null);
+    assert_eq!(body["activeFullVersion"], "guandan-classic-1.0.0");
+
+    // 回滚后新建房间回到内置经典；老房间不受影响（上一间仍是 lifecycle-1）。
+    let room = app
+        .create_room("ruleset-room-rolled-back")
+        .await
+        .expect("回滚后建房失败");
+    assert_eq!(
+        room.locked_ruleset_version(),
+        "guandan-classic-1.0.0"
+    );
+
+    // 回滚后没有第二层可回。
+    let (status, body) = admin(&app, "POST", "/api/admin/rulesets/rollback", None).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(body["reason"], "NOTHING_TO_ROLLBACK");
+
+    // 全链路每步都留审计。
+    let (status, body) = admin(&app, "GET", "/api/admin/audits", None).await;
+    assert_eq!(status, StatusCode::OK);
+    let actions: Vec<&str> = body["items"]
+        .as_array()
+        .expect("审计列表")
+        .iter()
+        .filter_map(|item| item["action"].as_str())
+        .collect();
+    for action in [
+        "ruleset.register",
+        "ruleset.dry_run",
+        "ruleset.canary",
+        "ruleset.promote",
+        "ruleset.rollback",
+    ] {
+        assert!(actions.contains(&action), "缺少审计 {action}: {actions:?}");
+    }
+}
+

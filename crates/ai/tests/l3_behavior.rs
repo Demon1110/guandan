@@ -53,6 +53,7 @@ fn l3_yields_to_partner_controlling_play() {
         partner: Some(2),
         partner_hand: Some(15),
         own_hand: 12,
+        hand_counts: [0; 4],
     };
     let legal = vec![Action::Pass, play(vec![106])];
     assert_eq!(
@@ -71,6 +72,7 @@ fn l3_yields_when_partner_is_closer_to_finish() {
         partner: Some(2),
         partner_hand: Some(3),
         own_hand: 12,
+        hand_counts: [0; 4],
     };
     let legal = vec![Action::Pass, play(vec![40, 41])];
     assert_eq!(
@@ -89,6 +91,7 @@ fn l3_takes_over_in_endgame_when_partner_hand_is_thick() {
         partner: Some(2),
         partner_hand: Some(15),
         own_hand: 8,
+        hand_counts: [0; 4],
     };
     let legal = vec![Action::Pass, play(vec![40, 41]), play(vec![42, 43])];
     assert_eq!(
@@ -107,7 +110,65 @@ fn l3_finishes_in_one_shot_regardless_of_partner() {
         partner: Some(2),
         partner_hand: Some(3),
         own_hand: 2,
+        hand_counts: [0; 4],
     };
     let legal = vec![Action::Pass, play(vec![40, 41])];
     assert_eq!(bot.decide_with_ctx(view, 0, &legal, &ctx), play(vec![40, 41]));
+}
+
+// ---------- 炸弹时机（实战口诀：枪不打四 / 炸七不炸八 / 报牌必拦） ----------
+
+// 我 seat0，手牌 = 四张9(炸弹) + 六张不同点数的散牌（无同型非炸牌可跟对子），
+// 对手 seat1 出一对4；此时唯一能压的是炸弹——正好检验「该不该炸」。
+const BOMB_TIMING_VIEW: &[u8] = br#"{"hand":{"cards":[14,40,66,92,2,4,6,8,10,12]},"seat.levels":[0,0],"discard":{"cards":[]},"lastPlay":{"seat":1,"patternId":"pair","cards":[30,31]},"round.level":0}"#;
+const BOMB_ACTION: [u16; 4] = [14, 40, 66, 92];
+
+fn timing_ctx(foe_count: usize) -> BotContext {
+    BotContext {
+        partner: Some(2),
+        partner_hand: Some(20),
+        own_hand: 10,
+        hand_counts: [0, foe_count, 0, 0],
+    }
+}
+
+#[test]
+fn l3_gun_does_not_fire_at_four() {
+    // 枪不打四：对手剩 4 张，很可能一手走完，炸弹留着别急着丢。
+    let bot = L3Bot::new();
+    let legal = vec![Action::Pass, play(BOMB_ACTION.to_vec())];
+    assert_eq!(
+        bot.decide_with_ctx(BOMB_TIMING_VIEW, 0, &legal, &timing_ctx(4)),
+        Action::Pass,
+        "对手剩 4 张不该开炸"
+    );
+}
+
+#[test]
+fn l3_bombs_when_opponent_reports_three() {
+    // 对手报牌 ≤3：必须卡住，炸弹该出就出。
+    let bot = L3Bot::new();
+    let legal = vec![Action::Pass, play(BOMB_ACTION.to_vec())];
+    assert_eq!(
+        bot.decide_with_ctx(BOMB_TIMING_VIEW, 0, &legal, &timing_ctx(3)),
+        play(BOMB_ACTION.to_vec()),
+        "对手剩 3 张必须压"
+    );
+}
+
+#[test]
+fn l3_bomb_seven_but_not_eight() {
+    // 炸七不炸八：7 张常见「三张+一炸」该炸；8 张结构未明再等。
+    let bot = L3Bot::new();
+    let legal = vec![Action::Pass, play(BOMB_ACTION.to_vec())];
+    assert_eq!(
+        bot.decide_with_ctx(BOMB_TIMING_VIEW, 0, &legal, &timing_ctx(7)),
+        play(BOMB_ACTION.to_vec()),
+        "对手剩 7 张该炸"
+    );
+    assert_eq!(
+        bot.decide_with_ctx(BOMB_TIMING_VIEW, 0, &legal, &timing_ctx(8)),
+        Action::Pass,
+        "对手剩 8 张再等等"
+    );
 }

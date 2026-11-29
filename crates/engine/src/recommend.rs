@@ -65,7 +65,7 @@ struct Closure {
 /// 默认权重全上；`mode` 省略 = `weighted`（§5.11 第 865、901 行）。
 pub fn resolve_config(ai: Option<&AiConfig>) -> (bool, RecommendWeights, RecommendMode) {
     match ai.and_then(|a| a.recommend.as_ref()) {
-        None => (true, RecommendWeights::default(), RecommendMode::Weighted),
+        None => (true, RecommendWeights::default(), RecommendMode::PreserveBomb),
         Some(rec) => (rec.enabled, rec.weights.unwrap_or_default(), rec.mode),
     }
 }
@@ -167,11 +167,16 @@ struct Choice {
     score: i64,
 }
 
-/// 一个剩余状态的最优子结构：累计分、手数、首组选择。
+/// 一个剩余状态的最优子结构：累计分、手数、保留的炸弹数、首组选择。
+///
+/// `bombs` 是「完整保留下来的炸弹组数」（4~8 炸 / 王炸）。它独立于分数：
+/// 分数口径下同花顺(55) > 4 炸(40)，纯按分数择优会把炸弹拆去凑顺子；
+/// 保炸模式用这一维把炸弹锁住，先保炸弹牌力、再追求少手数。
 #[derive(Clone, Debug)]
 struct Opt {
     score: i64,
     hands: u32,
+    bombs: u32,
     first: Option<Box<Choice>>,
 }
 
@@ -193,6 +198,7 @@ impl Memo {
                 Opt {
                     score: 0,
                     hands: 0,
+                    bombs: 0,
                     first: None,
                 };
                 cap
@@ -267,6 +273,7 @@ impl Memo {
             Opt {
                 score: 0,
                 hands: 0,
+                bombs: 0,
                 first: None,
             };
             self.cap
@@ -342,6 +349,25 @@ impl SearchParams<'_> {
                 }
                 false
             }
+            RecommendMode::PreserveBomb => {
+                // ① 能一把走完就是赢，绝对优先于保炸（炸弹留着也没机会用了）。
+                if (a.hands == 1) != (b.hands == 1) {
+                    return a.hands == 1;
+                }
+                // ② 保留炸弹数多者优先：拆炸凑顺子/同花顺在这里被否掉。
+                if a.bombs != b.bombs {
+                    return a.bombs > b.bombs;
+                }
+                // ③ 炸弹数相同，手数少优先。
+                if a.hands != b.hands {
+                    return a.hands < b.hands;
+                }
+                // ④ 最后才比分数。
+                if a.score != b.score {
+                    return a.score > b.score;
+                }
+                false
+            }
         }
     }
 
@@ -367,6 +393,7 @@ fn solve(params: &SearchParams, memo: &mut Memo, counts: &KeyCounts) -> Opt {
         return Opt {
             score: 0,
             hands: 0,
+            bombs: 0,
             first: None,
         };
     }
@@ -396,6 +423,7 @@ fn solve(params: &SearchParams, memo: &mut Memo, counts: &KeyCounts) -> Opt {
             let cand = Opt {
                 score: tail.score + single_score,
                 hands: tail.hands + 1,
+                bombs: tail.bombs,
                 first: Some(Box::new(choice)),
             };
             params.keep_best(&mut best, cand);
@@ -420,6 +448,7 @@ fn solve(params: &SearchParams, memo: &mut Memo, counts: &KeyCounts) -> Opt {
         let cand = Opt {
             score: tail.score + single_score,
             hands: tail.hands + 1,
+            bombs: tail.bombs,
             first: Some(Box::new(choice)),
         };
         params.keep_best(&mut best, cand);
@@ -441,6 +470,8 @@ fn solve(params: &SearchParams, memo: &mut Memo, counts: &KeyCounts) -> Opt {
                 let tail = solve(params, memo, &rest);
                 let rank_key = params.rank_key_same(a);
                 let score = params.group_score(closure.family, rank_key);
+                let bombs_kept =
+                    tail.bombs + u32::from(matches!(closure.family, Family::Bomb(_)));
                 let choice = Choice {
                     family: closure.family,
                     pattern_id: closure.pattern_id.clone(),
@@ -452,6 +483,7 @@ fn solve(params: &SearchParams, memo: &mut Memo, counts: &KeyCounts) -> Opt {
                 let cand = Opt {
                     score: tail.score + score,
                     hands: tail.hands + 1,
+                    bombs: bombs_kept,
                     first: Some(Box::new(choice)),
                 };
                 params.keep_best(&mut best, cand);
@@ -508,6 +540,8 @@ fn solve(params: &SearchParams, memo: &mut Memo, counts: &KeyCounts) -> Opt {
                     let cand = Opt {
                         score: tail.score + score,
                         hands: tail.hands + 1,
+                        // 顺子/连对/钢板本身不是炸弹；同花顺由后处理识别，不改变这里的口径。
+                        bombs: tail.bombs,
                         first: Some(Box::new(choice)),
                     };
                     params.keep_best(&mut best, cand);
@@ -535,6 +569,7 @@ fn solve(params: &SearchParams, memo: &mut Memo, counts: &KeyCounts) -> Opt {
                 let cand = Opt {
                     score: tail.score + score,
                     hands: tail.hands + 1,
+                    bombs: tail.bombs + 1, // 王炸同为炸弹牌力
                     first: Some(Box::new(choice)),
                 };
                 params.keep_best(&mut best, cand);
@@ -546,6 +581,7 @@ fn solve(params: &SearchParams, memo: &mut Memo, counts: &KeyCounts) -> Opt {
     let result = best.unwrap_or(Opt {
         score: 0,
         hands: 0,
+        bombs: 0,
         first: None,
     });
     memo.insert(key, result.clone());
@@ -1138,7 +1174,81 @@ mod tests {
         let (enabled, w, mode) = resolve_config(None);
         assert!(enabled);
         assert_eq!(w, RecommendWeights::default());
-        assert_eq!(mode, RecommendMode::Weighted);
+        assert_eq!(mode, RecommendMode::PreserveBomb);
+    }
+
+    #[test]
+    fn preserve_bomb_keeps_bomb_intact() {
+        // 手牌：♠3 ♠4 + 四张5(炸弹) + ♠6 ♠7。
+        // 拆炸可凑 3-4-5-6-7 顺子（分数 40+bonus > 4炸40，且只剩三张5=三张，共2手），
+        // 但保炸模式应保留完整 4 炸，宁可多走几手。
+        const CLASSIC: &str = include_str!("../tests/fixtures/guandan-classic/ruleset.yaml");
+        let ruleset = crate::ruleset::from_yaml(CLASSIC).expect("经典规则集应可构造");
+        let ladder = crate::ruleset::ladder::synthetic_ladder(&ruleset);
+        let ctx = crate::patterns::RankContext::new(&ruleset, Some(0));
+        let hand: Vec<u16> = vec![2, 4, 6, 32, 58, 84, 8, 10]; // ♠3 ♠4 ♠5 ♥5 ♦5 ♣5 ♠6 ♠7
+        let layout = recommend_layout(&ruleset, &ladder, &ctx, &hand);
+        let bomb_groups: Vec<_> = layout
+            .groups
+            .iter()
+            .filter(|g| g.pattern_id.starts_with("bomb-"))
+            .collect();
+        assert_eq!(bomb_groups.len(), 1, "应保留完整 4 炸，得到 {layout:?}");
+        assert_eq!(bomb_groups[0].cards.len(), 4, "炸弹不得被拆成三张/顺子");
+        assert!(
+            bomb_groups[0].cards.iter().all(|c| [6, 32, 58, 84].contains(c)),
+            "炸弹应是四张5，得到 {:?}",
+            bomb_groups[0].cards
+        );
+    }
+
+    #[test]
+    fn weighted_mode_would_split_bomb() {
+        // 对照：旧的 weighted 口径（分数优先）确实会拆 4 炸去凑顺子——
+        // 证明保炸模式的行为差异来自模式本身，而不是这手牌本来就拆不动。
+        const CLASSIC: &str = include_str!("../tests/fixtures/guandan-classic/ruleset.yaml");
+        let mut ruleset = crate::ruleset::from_yaml(CLASSIC).expect("经典规则集应可构造");
+        ruleset.ai = Some(crate::ruleset::model::AiConfig {
+            features: vec![],
+            hint: false,
+            recommend: Some(crate::ruleset::model::RecommendConfig {
+                enabled: true,
+                mode: RecommendMode::Weighted,
+                weights: None,
+            }),
+        });
+        let ladder = crate::ruleset::ladder::synthetic_ladder(&ruleset);
+        let ctx = crate::patterns::RankContext::new(&ruleset, Some(0));
+        let hand: Vec<u16> = vec![2, 4, 6, 32, 58, 84, 8, 10];
+        let layout = recommend_layout(&ruleset, &ladder, &ctx, &hand);
+        let bomb_groups: Vec<_> = layout
+            .groups
+            .iter()
+            .filter(|g| g.pattern_id.starts_with("bomb-"))
+            .collect();
+        assert!(bomb_groups.is_empty(), "weighted 模式应拆炸凑顺子，得到 {layout:?}");
+    }
+
+    #[test]
+    fn preserve_bomb_prefers_one_hand_finish() {
+        // 一把走完 = 直接赢，优先级高于保炸弹（炸弹留着也没机会用了）。
+        const CLASSIC: &str = include_str!("../tests/fixtures/guandan-classic/ruleset.yaml");
+        let ruleset = crate::ruleset::from_yaml(CLASSIC).expect("经典规则集应可构造");
+        let w = weights();
+        let params = SearchParams {
+            ruleset: &ruleset,
+            ctx: &crate::patterns::RankContext::new(&ruleset, Some(0)),
+            weights: &w,
+            mode: RecommendMode::PreserveBomb,
+            closure: &[],
+            n_non_joker: 13,
+        };
+        let one_hand = Opt { score: -100, hands: 1, bombs: 0, first: None };
+        let two_bombs = Opt { score: 900, hands: 2, bombs: 2, first: None };
+        assert!(params.strictly_better(&one_hand, &two_bombs));
+        // 同为多手时，炸弹多者优先。
+        let no_bomb = Opt { score: 900, hands: 3, bombs: 0, first: None };
+        assert!(params.strictly_better(&two_bombs, &no_bomb));
     }
 
     #[test]
@@ -1150,6 +1260,7 @@ mod tests {
                 Opt {
                     score: key as i64,
                     hands: 1,
+                    bombs: 0,
                     first: None,
                 },
             );

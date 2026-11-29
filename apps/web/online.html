@@ -106,6 +106,53 @@
           </div>
         </div>
       </section>
+
+      <!-- ===== 战绩 / 排行榜 ===== -->
+      <section class="card span-2" id="records-card">
+        <div class="card-head">
+          <div>
+            <h2>战绩与排行榜</h2>
+            <p class="muted">只统计排位真人场；休闲、混编、人机房不计段位，也不进榜。</p>
+          </div>
+          <span class="pill" id="records-pill">v1 初始段位</span>
+        </div>
+        <div class="records-grid">
+          <div class="records-block">
+            <div class="block-head">
+              <h3>我的战绩</h3>
+              <button id="profile-refresh" class="ghost slim">刷新</button>
+            </div>
+            <div id="profile-guest" class="empty">
+              <strong>登录后查看</strong>
+              <p>排位场结束会写段位分；游客局不记战绩。</p>
+            </div>
+            <div id="profile-body" class="hidden">
+              <div id="profile-summary" class="stat-grid"></div>
+              <p class="fine" id="profile-note"></p>
+              <div id="profile-matches" class="match-list"></div>
+              <div id="profile-empty" class="empty hidden">
+                <strong>还没有排位战绩</strong>
+                <p>开一桌排位，打完一整场（过 A 或安全上限）后这里会出现记录。</p>
+              </div>
+              <div class="row between">
+                <span class="fine" id="profile-count"></span>
+                <button id="profile-more" class="ghost slim hidden">加载更多</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="records-block">
+            <div class="block-head">
+              <h3>排行榜</h3>
+              <button id="leader-refresh" class="ghost slim">刷新</button>
+            </div>
+            <p class="fine" id="leaderboard-meta">按段位分、场次依次排序，取前 10 名。</p>
+            <div id="leaderboard" class="leader-list">
+              <div class="empty"><strong>读取中</strong><p>正在拉排行榜…</p></div>
+            </div>
+          </div>
+        </div>
+      </section>
     </main>
 
     <section id="waiting" class="waiting hidden">

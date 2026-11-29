@@ -12,6 +12,7 @@ const navItems = [
   { name: "overview", path: "/", title: "总览", hint: "账号、对局与系统状态" },
   { name: "users", path: "/users", title: "用户管理", hint: "检索、启用与禁用" },
   { name: "games", path: "/games", title: "玩法配置", hint: "模式开关与续局节奏" },
+  { name: "rules", path: "/rules", title: "规则发布", hint: "注册、dry-run、灰度与回滚" },
   { name: "matches", path: "/matches", title: "对局记录", hint: "已结束场次只读视图" },
   { name: "audits", path: "/audits", title: "审计日志", hint: "后台写操作留痕" },
 ];
@@ -67,7 +68,7 @@ function logout() {
           </div>
         </div>
         <button class="btn btn--quiet btn--block" type="button" @click="logout">退出登录</button>
-        <p class="sidebar__version">gf-admin 0.1.0 · M2</p>
+        <p class="sidebar__version">gf-admin 0.1.0 · M3</p>
       </div>
     </aside>
 

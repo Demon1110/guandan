@@ -53,7 +53,7 @@ impl BotPolicy for L0Bot {
         view_bytes: &[u8],
         seat: u8,
         legal: &[Action],
-        _ctx: &BotContext,
+        ctx: &BotContext,
         plan: Option<&HandPlan>,
     ) -> Action {
         let Some(plan) = plan else {
@@ -69,11 +69,13 @@ impl BotPolicy for L0Bot {
             return action;
         }
         // 跟牌：合法集里只留「不拆组」的候选，挑不出就过牌——宁可过，不拆对子。
-        // 炸弹永远不在此路径顺手打出：它是压场/冲刺资源，只有全是炸弹时才 Pass。
+        // 炸弹默认不在此路径顺手打出；仅当公开报牌触发基础口诀（对手≤3必拦 / 剩7该炸）
+        // 才放行，让简单档也能抓住关键时机，同时不变成"无脑炸"。
+        let allow_bomb = crate::bomb_timing::basic_bomb_ok(ctx, seat);
         legal
             .iter()
             .filter(|a| count_of(a) > 0)
-            .filter(|a| !is_bomb_shape(a))
+            .filter(|a| allow_bomb || !is_bomb_shape(a))
             .filter(|a| !crate::plan::splits_plan(crate::plan::action_cards(a), plan))
             .min_by_key(|a| (top_rank_of(a), count_of(a), cards_key_of(a)))
             .cloned()

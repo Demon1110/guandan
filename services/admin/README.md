@@ -45,6 +45,7 @@ npm run dev
 | `/#/` | 总览 | 账号规模、近 24h 新增与对局、在线房间、存储与 Redis 状态、当前玩法摘要 |
 | `/#/users` | 用户管理 | 按玩家 ID / 昵称 / 手机尾号检索，按启用状态筛选，分页，启用或禁用账号 |
 | `/#/games` | 玩法配置 | 展示名、对外开关、开放模式（休闲 / 排位 / 混合）、结算续局间隔；保存后立即生效 |
+| `/#/rules` | 规则发布 | 注册规则集源码（L1/L2 即时校验）、异步 dry-run L1–L4、按比例灰度、全量与一键回滚；展示四级校验结果与 findings |
 | `/#/matches` | 对局记录 | 已结束场次只读列表：场次、模式、胜方、结束原因、开始时间、时长 |
 | `/#/audits` | 审计日志 | 最近 100 条后台写操作，按用户 / 玩法筛选 |
 
@@ -54,7 +55,11 @@ npm run dev
 - 关闭玩法只拦**新建房间和新匹配入队**（`403 GAME_DISABLED`），已经在跑的房间仍可重连收尾。
 - 关闭某个模式后，该模式的建房 / 入队返回 `403 GAME_MODE_DISABLED`；至少保留一个模式。
 - 续局间隔只影响之后新建的房间，已开局房间保持原节奏；范围 1 秒–10 分钟。
-- 规则集注册、dry-run、灰度和回滚属于 M3，这一版不做。
+- 规则集注册后不可覆盖，改规则要换新版本号；灰度与全量都要求先跑完 L1–L4 dry-run 且零 finding。
+- dry-run 的 L3 要跑 200 局，接口改为异步任务：前端每 2 秒轮询一次，最长等 3 分钟；单次只允许同版本一个任务。
+- 灰度只影响新建房间，按建桌序号分流（`seq % 100 < percent`）；已在跑的房间不热切换。
+- 全量发布保留一层 `previousFull`；一键回滚回到上一版，没有上一版时回到编译期内置经典。
+- 注册、dry-run、灰度、全量、回滚都会写 `ruleset.*` 审计，可在审计日志页回溯。
 
 ## 构建与部署
 
@@ -83,7 +88,7 @@ services/admin/
 │  ├─ layouts/AdminLayout.vue
 │  ├─ components/          # Toast、确认弹窗、状态胶囊、空态、分页、导航图标
 │  ├─ lib/                 # 时间/模式等格式化、toast 状态
-│  └─ views/               # 登录、总览、用户、玩法、对局、审计
+│  └─ views/               # 登录、总览、用户、玩法、规则发布、对局、审计
 └─ dist/                   # 构建产物，不入库
 ```
 
@@ -100,6 +105,13 @@ services/admin/
 | `GET` | `/api/admin/games` | 玩法配置 |
 | `PUT` | `/api/admin/games/guandan` | 保存玩法配置 |
 | `GET` | `/api/admin/matches` | 对局记录 |
+| `GET` | `/api/admin/rulesets` | 规则注册表与发布态 |
+| `POST` | `/api/admin/rulesets` | 注册规则集源码 |
+| `POST` | `/api/admin/rulesets/{version}/dry-run` | 启动异步 dry-run |
+| `GET` | `/api/admin/rulesets/dry-runs/{jobId}` | 轮询 dry-run 报告 |
+| `POST` | `/api/admin/rulesets/{version}/canary` | 灰度发布 |
+| `POST` | `/api/admin/rulesets/{version}/promote` | 全量发布 |
+| `POST` | `/api/admin/rulesets/rollback` | 回滚上一版 |
 | `GET` | `/api/admin/audits` | 审计日志 |
 
 完整契约、错误码和没有 PG 时的降级行为见 `services/server/README.md` 的「运营后台接口」一节。

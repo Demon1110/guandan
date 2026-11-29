@@ -298,10 +298,10 @@ onMounted(load);
           <ul class="note-list">
             <li>玩法开关与模式：下一次建房 / 入队即生效。</li>
             <li>续局间隔：只影响之后新建的房间。</li>
-            <li>规则集版本由编译产物决定，后台只能查看。</li>
+            <li>规则集版本由“规则发布”页决定；已建房间保持建桌时的版本。</li>
             <li>保存成功会写一条 <code>game.setting</code> 审计。</li>
           </ul>
-          <p class="panel__footnote">规则集注册、dry-run、灰度与回滚属 M3 范围，不在当前管理台。</p>
+          <p class="panel__footnote">规则注册、dry-run、灰度与回滚在“规则发布”页完成，发布只影响新房间。</p>
         </article>
       </aside>
     </div>

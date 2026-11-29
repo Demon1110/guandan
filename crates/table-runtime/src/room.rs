@@ -75,16 +75,21 @@ pub enum PlayerStatus {
 
 /// bot 决策上下文：设计 §5.11 的 `partner.state` 特征（AI-L1 档位起可用）。
 ///
-/// 只含**本座位阵营可见**的信息——搭档座位号与搭档剩余手牌张数。对手手牌数、对手手牌内容
-/// 一律不给（§3.3 约束 3）。没有队伍信息的规则集里 `partner` 为 `None`。
+/// 信息边界：只给牌桌上**公开可见**的信息——各座位剩余张数（真人也能数出来，
+/// 是"枪不打四/炸七不炸八/对手报牌必须压"的依据）与搭档座位号。
+/// **任何人的手牌内容仍一律不给**（§3.3 约束 3）：`hand_counts` 只有数字，没有牌 id。
+/// 没有队伍信息的规则集里 `partner` 为 `None`。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct BotContext {
     /// 搭档座位号（`teams` 里与 `seat` 同队的另一座）。
     pub partner: Option<u8>,
-    /// 搭档剩余手牌张数。
+    /// 搭档剩余手牌张数（保留字段，等价于 `hand_counts[partner]`）。
     pub partner_hand: Option<usize>,
     /// 本座位剩余手牌张数（与 `view.hand` 一致）。
     pub own_hand: usize,
+    /// 四个座位的剩余手牌张数（公开信息，下标=座位号）。仅张数、不含手牌内容。
+    /// 缺省为 `[0;4]`，此时 AI 应退化为不看张数的旧口径。
+    pub hand_counts: [usize; 4],
 }
 
 /// 一手牌的「推荐拆分」：`recommend` 的对外形态，只含牌型与牌。
@@ -350,6 +355,25 @@ impl Room {
     pub fn new(config: RoomConfig) -> Result<Self, RoomError> {
         let body = from_yaml(CLASSIC_RULESET_YAML)
             .map_err(|e| RoomError::Engine(format!("classic 规则集构造失败：{e:?}")))?;
+        Self::build(config, body)
+    }
+
+    /// 用后台注册的 RuleSet 建桌：`yaml` 是发布态源码，`version` 已由调用方校验并锁定。
+    ///
+    /// 只影响新房间；已在跑的房间继续用建桌时的规则，不做热切换。
+    pub fn new_with_ruleset_yaml(
+        config: RoomConfig,
+        yaml: &str,
+        version: &str,
+    ) -> Result<Self, RoomError> {
+        let body = from_yaml(yaml)
+            .map_err(|e| RoomError::Engine(format!("规则集 {version} 构造失败：{e:?}")))?;
+        let mut config = config;
+        config.ruleset_version = version.to_owned();
+        Self::build(config, body)
+    }
+
+    fn build(config: RoomConfig, body: gf_engine::ruleset::RuleSetBody) -> Result<Self, RoomError> {
         let seat_count = body.seats.count as usize;
         if config.players.len() != seat_count {
             return Err(RoomError::Engine(format!(
@@ -497,6 +521,20 @@ impl Room {
         self.legal_normalized()
     }
 
+    /// 座位所属队伍下标（0 起，按 RuleSet `seats.teams` 顺序）。
+    ///
+    /// 结算写段位时用它把座位映射到 `winner_team`；不要在服务端另按奇偶猜队伍，
+    /// 族内变体可能改成别的同桌组合。
+    pub fn team_of_seat(&self, seat: u8) -> Option<u8> {
+        self.engine
+            .ruleset
+            .seats
+            .teams
+            .iter()
+            .position(|team| team.contains(&seat))
+            .map(|index| index as u8)
+    }
+
     /// 本座位 bot 的决策上下文（`partner.state`）：搭档座位与搭档剩余手牌张数。
     pub fn bot_context(&self, seat: u8) -> BotContext {
         let teams = &self.engine.ruleset.seats.teams;
@@ -504,12 +542,17 @@ impl Room {
             .iter()
             .find(|team| team.contains(&seat))
             .and_then(|team| team.iter().copied().find(|&s| s != seat));
-        let own_hand = self.own_hand_len(seat);
-        let partner_hand = partner.map(|p| self.own_hand_len(p));
+        let mut hand_counts = [0usize; 4];
+        for s in 0..4u8 {
+            hand_counts[s as usize] = self.own_hand_len(s);
+        }
+        let own_hand = hand_counts[seat as usize];
+        let partner_hand = partner.map(|p| hand_counts[p as usize]);
         BotContext {
             partner,
             partner_hand,
             own_hand,
+            hand_counts,
         }
     }
 
@@ -1037,6 +1080,9 @@ impl Room {
             return self.apply_action(idx, candidate, now_ms, None);
         }
         // bot 决策不合法：退化为合法首条并记托管（`BotIllegal`）。
+        if cfg!(debug_assertions) {
+            eprintln!("[bot-illegal] seat={idx} candidate={candidate:?} legal={legal:?}");
+        }
         let fallback = legal.into_iter().next().unwrap_or(Action::Pass);
         self.apply_action(idx, fallback, now_ms, Some(AutoReason::BotIllegal))
     }

@@ -13,6 +13,7 @@
 //! - **AI-L2 / `hard`**：L1 + 记牌（用 `discard` 推断谁还能压）与炸弹时机（按手上的炸弹数
 //!   定开炸门槛）。
 
+pub mod bomb_timing;
 pub mod l0;
 pub mod l1;
 pub mod l2;

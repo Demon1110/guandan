@@ -170,6 +170,8 @@ fn choose(
         last_is_bomb,
         level,
         plan,
+        ctx,
+        seat,
     )
 }
 
@@ -252,7 +254,7 @@ fn cooperate(
     None
 }
 
-/// 跟牌：同张数、不拆组的候选里取合成牌力最小；按炸弹数定开炸门槛。
+/// 跟牌：同张数、不拆组的候选里取合成牌力最小；炸弹按实战口诀择机而动。
 fn follow(
     plays: &[&Action],
     seen: &[u16],
@@ -261,6 +263,8 @@ fn follow(
     last_is_bomb: bool,
     level: Option<u8>,
     plan: Option<&HandPlan>,
+    ctx: &BotContext,
+    seat: u8,
 ) -> Action {
     let candidates = same_shape(plays, last_cards.len(), plan);
     let last_top = last_cards
@@ -300,15 +304,17 @@ fn follow(
         return best.clone();
     }
 
-    // 炸弹时机：对手炸弹/强牌（合成位 ≥10，即 J 以上）或自己手牌 ≤8 才考虑开炸；
-    // 两个以上炸弹更愿意（阈值降到 8），只剩一个且手牌厚则留住。
-    let mut worth_bomb = last_is_bomb || last_top >= 10 || hand.len() <= 8;
+    // 炸弹时机：实战口诀（枪不打四 / 炸七不炸八 / 对手报牌必拦）+ 炸弹牌力保留。
     let bombs = bomb_count_in_hand(hand);
-    if bombs >= 2 {
-        worth_bomb = last_is_bomb || last_top >= 8 || hand.len() <= 8;
-    } else if bombs == 1 && hand.len() > 14 && last_top < 12 {
-        worth_bomb = false;
-    }
+    let worth_bomb = crate::bomb_timing::worth_bomb(
+        ctx,
+        seat,
+        hand.len(),
+        bombs,
+        last_is_bomb,
+        last_top,
+        crate::bomb_timing::BombTiming::Full,
+    );
     if worth_bomb {
         if let Some(bomb) = plays
             .iter()

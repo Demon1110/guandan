@@ -79,6 +79,58 @@ export interface MatchPage {
   pageSize: number;
 }
 
+export interface RuleFinding {
+  level: string;
+  code: string;
+  severity: string;
+  location: string;
+  message: string;
+}
+
+export interface RuleValidation {
+  ok: boolean;
+  canaryEligible: boolean;
+  ranLevels: string[];
+  findings: RuleFinding[];
+  ranAtMs: number;
+}
+
+export interface RuleVersion {
+  version: string;
+  rulesetId: string;
+  sourceYaml: string;
+  status: "draft" | "canary" | "full" | "retired";
+  canaryPercent: number;
+  validation: RuleValidation;
+  createdAtMs: number;
+  updatedAtMs: number;
+}
+
+export interface DryRunJob {
+  jobId: string;
+  version: string;
+  status: "running" | "done" | "failed";
+  startedAtMs: number;
+  finishedAtMs: number | null;
+  validation: RuleValidation | null;
+  error: string | null;
+}
+
+export interface RuleDeploy {
+  fullVersion: string | null;
+  canaryVersion: string | null;
+  canaryPercent: number;
+  previousFull: string | null;
+  updatedAtMs: number;
+}
+
+export interface RulesPage {
+  items: RuleVersion[];
+  deploy: RuleDeploy;
+  builtinVersion: string;
+  activeFullVersion: string;
+}
+
 export interface AuditEntry {
   auditId: string;
   action: string;

@@ -45,7 +45,7 @@ pub use auth::{Auth, Profile, Session};
 pub use config::{DatabaseConfig, RedisConfig, ServerConfig, SmsConfig};
 pub use host::{JoinError, ReplayExportError, RoomHost, RoomOptions};
 pub use lobby::{CodeLookup, Lobby, Mode, TicketState};
-pub use store::{RoundRow, StorageEvent, Store};
+pub use store::{RoundPlayerRow, RoundRow, StorageEvent, Store};
 
 /// 本服务只承载掼蛋一个玩法（`GET /api/games` 的 `gameId` 取值）。
 pub const GAME_ID: &str = "guandan";
@@ -240,6 +240,26 @@ impl App {
             }
             Err(err) => eprintln!("[admin] 恢复审计失败：{err}"),
         }
+        match (store.load_rule_versions().await, store.load_rule_deploy().await) {
+            (Ok(rows), Ok(deploy)) => {
+                let rules: Vec<crate::admin::RuleVersion> =
+                    rows.into_iter().map(Into::into).collect();
+                let deploy: crate::admin::RuleDeploy =
+                    deploy.map(Into::into).unwrap_or_default();
+                let full = deploy
+                    .full_version
+                    .clone()
+                    .unwrap_or_else(|| "内置经典".to_owned());
+                let canary = deploy
+                    .canary_version
+                    .clone()
+                    .map(|version| format!("{version}({}%)", deploy.canary_percent))
+                    .unwrap_or_else(|| "无".to_owned());
+                self.admin.restore_rules(rules, deploy).await;
+                eprintln!("[admin] 已恢复规则发布态：full={full} canary={canary}");
+            }
+            (Err(err), _) | (_, Err(err)) => eprintln!("[admin] 恢复规则发布态失败：{err}"),
+        }
     }
 
     fn store(&self) -> Option<&Store> {
@@ -270,9 +290,10 @@ impl App {
                 winner_team,
                 end_reason,
                 ended_at_ms,
+                players,
             } => {
                 store
-                    .finish_match(&match_id, winner_team, end_reason, ended_at_ms)
+                    .finish_match(&match_id, winner_team, end_reason, ended_at_ms, &players)
                     .await;
             }
         }
@@ -331,8 +352,16 @@ impl App {
             tick_ms: self.cfg.tick_ms,
             next_deal_ms,
         };
-        let room = RoomHost::spawn(match_id.to_owned(), seed, opts)
-            .map_err(|err| RoomCreateError::Engine(err.to_string()))?;
+        let room = RoomHost::spawn_with_ruleset(
+            match_id.to_owned(),
+            seed,
+            opts,
+            self.admin
+                .pick_ruleset()
+                .await
+                .map(|ruleset| (ruleset.version, ruleset.yaml)),
+        )
+        .map_err(|err| RoomCreateError::Engine(err.to_string()))?;
         if self.store().is_some() {
             room.attach_recorder(self.storage_tx.clone());
         }
@@ -562,6 +591,8 @@ impl App {
             .route("/api/auth/logout", post(auth_logout))
             .route("/api/auth/refresh", post(auth_refresh))
             .route("/api/profile", get(profile))
+            .route("/api/history/matches", get(history_matches))
+            .route("/api/leaderboard", get(leaderboard))
             .route("/api/games", get(games))
             .route("/api/replays/{match_id}", get(replay_package))
             .route("/ws", get(ws_upgrade))
@@ -618,11 +649,17 @@ pub fn now_unix_ms() -> u64 {
         .unwrap_or(0)
 }
 
-/// 按名次表回填 `(seat, player_id, rank)`：`player_id` 取座位归属，未登录座位为 `None`。
-async fn seat_players(room: &Arc<RoomHost>, ranks: &[u8]) -> Vec<(u8, Option<String>, u8)> {
+/// 按名次表回填 `RoundPlayerRow`：`player_id` 取座位归属（匿名座位为 `None`），
+/// `team` 从 RuleSet `seats.teams` 取，服务端不按座位奇偶猜。
+async fn seat_players(room: &Arc<RoomHost>, ranks: &[u8]) -> Vec<store::RoundPlayerRow> {
     let mut players = Vec::with_capacity(ranks.len());
     for (index, seat) in ranks.iter().enumerate() {
-        players.push((*seat, room.seat_owner(*seat).await, (index + 1) as u8));
+        players.push(store::RoundPlayerRow {
+            seat: *seat,
+            player_id: room.seat_owner(*seat).await,
+            rank: (index + 1) as u8,
+            team: room.team_of_seat(*seat).await.unwrap_or(*seat % 2),
+        });
     }
     players
 }
@@ -699,7 +736,7 @@ async fn healthz(State(app): State<Arc<App>>) -> impl IntoResponse {
         "status": "ok",
         "rooms": rooms,
         "uptime_ms": app.started_at.elapsed().as_millis() as u64,
-        "ruleset_version": gf_table_runtime::DEFAULT_RULESET_VERSION,
+        "ruleset_version": admin::active_ruleset_version(&app).await,
     }))
 }
 
@@ -790,14 +827,14 @@ async fn room_create(
                 StatusCode::FORBIDDEN,
                 Json(serde_json::json!({"reason": "GAME_MODE_DISABLED"})),
             )
-                .into_response()
+                .into_response();
         }
         Err(RoomCreateError::TooManyRooms) => {
             return (
                 StatusCode::TOO_MANY_REQUESTS,
                 Json(serde_json::json!({"reason": "RATE_LIMITED"})),
             )
-                .into_response()
+                .into_response();
         }
         Err(err) => {
             eprintln!("[lobby] 建房失败：{err:?}");
@@ -1396,7 +1433,7 @@ async fn games(
             "displayName": setting.display_name,
             "enabled": setting.enabled,
             "modes": modes,
-            "rulesetVersion": gf_table_runtime::DEFAULT_RULESET_VERSION,
+            "rulesetVersion": admin::active_ruleset_version(&app).await,
             "seatsCount": host::SEATS,
             "nextDealMs": setting.next_deal_ms,
             "updatedAtMs": setting.updated_at_ms,
@@ -1415,11 +1452,146 @@ async fn profile(State(app): State<Arc<App>>, headers: HeaderMap) -> axum::respo
     let Some(profile) = app.auth.profile(&player_id) else {
         return unauthorized();
     };
+    let stats = match app.store().filter(|store| store.pg_enabled()) {
+        Some(store) => match store.player_stats(&player_id).await {
+            Ok(rows) => rows
+                .into_iter()
+                .map(|row| {
+                    serde_json::json!({
+                        "gameId": row.game_id,
+                        "rankLevel": row.rank_level,
+                        "rating": row.rating,
+                        "placementLeft": row.placement_left,
+                        "ratingGames": row.rating_games,
+                        "roundsTotal": row.rounds_total,
+                        "wins": row.wins,
+                        "updatedAt": row.updated_at_ms,
+                    })
+                })
+                .collect::<Vec<_>>(),
+            Err(err) => {
+                eprintln!("[profile] 读取玩家统计失败：{err}");
+                Vec::new()
+            }
+        },
+        None => Vec::new(),
+    };
     Json(serde_json::json!({
         "playerId": profile.player_id,
         "nickname": profile.nickname,
         "phoneTail4": profile.phone_tail4,
-        "stats": [],
+        "stats": stats,
+    }))
+    .into_response()
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct HistoryQuery {
+    page: Option<u32>,
+    page_size: Option<u32>,
+}
+
+/// `GET /api/history/matches`（§5.15）：按登录玩家反查场次，分页返回摘要。
+async fn history_matches(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    Query(query): Query<HistoryQuery>,
+) -> axum::response::Response {
+    use axum::response::IntoResponse as _;
+    let player_id = match app.authenticate(&headers) {
+        Ok(Some(player_id)) => player_id,
+        Ok(None) => return unauthorized(),
+        Err(resp) => return *resp,
+    };
+    let page = query.page.unwrap_or(1).max(1);
+    let page_size = query.page_size.unwrap_or(20).clamp(1, 50);
+    let offset = u64::from((page - 1).saturating_mul(page_size));
+    let (rows, total) = match app.store().filter(|store| store.pg_enabled()) {
+        Some(store) => match store
+            .player_matches(&player_id, i64::from(page_size), offset as i64)
+            .await
+        {
+            Ok(pair) => pair,
+            Err(err) => {
+                eprintln!("[history] 查询玩家战绩失败：{err}");
+                return storage_unavailable();
+            }
+        },
+        None => (Vec::new(), 0),
+    };
+    let items: Vec<serde_json::Value> = rows
+        .into_iter()
+        .map(|row| {
+            serde_json::json!({
+                "matchId": row.match_id,
+                "gameId": row.game_id,
+                "matchType": row.match_type,
+                "winnerTeam": row.winner_team,
+                "playerTeam": row.player_team,
+                "endReason": row.end_reason,
+                "startedAt": row.started_at_ms,
+                "endedAt": row.ended_at_ms,
+                "rounds": row.rounds,
+            })
+        })
+        .collect();
+    Json(serde_json::json!({
+        "items": items,
+        "total": total,
+        "page": page,
+        "pageSize": page_size,
+    }))
+    .into_response()
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LeaderboardQuery {
+    game_id: Option<String>,
+    limit: Option<u32>,
+}
+
+/// `GET /api/leaderboard`：公开只读，按 `(rating, ratingGames)` 降序。
+async fn leaderboard(
+    State(app): State<Arc<App>>,
+    Query(query): Query<LeaderboardQuery>,
+) -> axum::response::Response {
+    use axum::response::IntoResponse as _;
+    let game_id = query
+        .game_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or(GAME_ID);
+    let limit = query.limit.unwrap_or(20).clamp(1, 100);
+    let rows = match app.store().filter(|store| store.pg_enabled()) {
+        Some(store) => match store.leaderboard(game_id, i64::from(limit)).await {
+            Ok(rows) => rows,
+            Err(err) => {
+                eprintln!("[leaderboard] 查询排行榜失败：{err}");
+                return storage_unavailable();
+            }
+        },
+        None => Vec::new(),
+    };
+    let items: Vec<serde_json::Value> = rows
+        .into_iter()
+        .enumerate()
+        .map(|(index, row)| {
+            serde_json::json!({
+                "rank": index + 1,
+                "playerId": row.player_id,
+                "nickname": row.nickname,
+                "rating": row.rating,
+                "ratingGames": row.rating_games,
+                "rankLevel": row.rank_level,
+            })
+        })
+        .collect();
+    Json(serde_json::json!({
+        "gameId": game_id,
+        "items": items,
     }))
     .into_response()
 }

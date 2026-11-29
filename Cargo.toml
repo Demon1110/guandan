@@ -14,3 +14,12 @@ members = [
     "tools/replay-viewer",
 ]
 resolver = "2"
+
+# 体积优先的发布配置：wasm 走浏览器加载，1.6MB → 目标显著压缩。
+# - opt-level="z"：优先体积（比 "s" 更激进）；native 服务仍可接受。
+# - strip=true：去掉 name/custom 段（原约 280KB 调试符号）。
+# - 不开 LTO：实测 fat/thin 在本机均导致链接阶段 >10 分钟，性价比低；
+#   体积大头（custom 段）由 strip 解决，code 段靠 opt-level="z" 压缩。
+[profile.release]
+opt-level = "z"
+strip = true

@@ -108,6 +108,8 @@ struct Reservation {
 /// 一张联机桌。
 pub struct RoomHost {
     match_id: String,
+    /// 建桌时锁定的规则集版本；结算行与后台展示都用它，不随发布态热切换。
+    ruleset_version: String,
     room: Mutex<Room>,
     out: RwLock<HashMap<u8, mpsc::Sender<Vec<u8>>>>,
     /// HTTP 阶段预占的座位，WS 入座时兑现。
@@ -143,21 +145,57 @@ pub struct RoomHost {
 }
 
 impl RoomHost {
+    /// 建桌锁定的规则集版本（巡检与测试用）。
+    pub fn locked_ruleset_version(&self) -> &str {
+        &self.ruleset_version
+    }
+
     /// 建桌并启动主循环（需在 tokio 运行时内调用）。
     pub fn spawn(
         match_id: impl Into<String>,
         seed: u64,
         opts: RoomOptions,
     ) -> Result<Arc<Self>, RoomError> {
+        Self::spawn_with_ruleset(match_id, seed, opts, None)
+    }
+
+    /// 用后台发布态建桌：`Some((version, yaml))` 用注册规则集，`None` 用内置经典。
+    ///
+    /// 指定规则集在建桌时解析一次；解析失败直接拒绝建房，不静默回落经典。
+    pub fn spawn_with_ruleset(
+        match_id: impl Into<String>,
+        seed: u64,
+        opts: RoomOptions,
+        ruleset: Option<(String, String)>,
+    ) -> Result<Arc<Self>, RoomError> {
         let match_id = match_id.into();
-        let room = Room::new(RoomConfig {
-            match_id: match_id.clone(),
-            ruleset_version: DEFAULT_RULESET_VERSION.to_owned(),
-            seed,
-            players: vec![PlayerKind::Human; SEATS as usize],
-        })?;
+        let (ruleset_version, room) = match ruleset {
+            Some((version, yaml)) => {
+                let room = Room::new_with_ruleset_yaml(
+                    RoomConfig {
+                        match_id: match_id.clone(),
+                        ruleset_version: version.clone(),
+                        seed,
+                        players: vec![PlayerKind::Human; SEATS as usize],
+                    },
+                    &yaml,
+                    &version,
+                )?;
+                (version, room)
+            }
+            None => {
+                let room = Room::new(RoomConfig {
+                    match_id: match_id.clone(),
+                    ruleset_version: DEFAULT_RULESET_VERSION.to_owned(),
+                    seed,
+                    players: vec![PlayerKind::Human; SEATS as usize],
+                })?;
+                (DEFAULT_RULESET_VERSION.to_owned(), room)
+            }
+        };
         let host = Arc::new(Self {
             match_id,
+            ruleset_version,
             room: Mutex::new(room),
             out: RwLock::new(HashMap::new()),
             reserved: Mutex::new(HashMap::new()),
@@ -290,7 +328,7 @@ impl RoomHost {
             Some(_) => {
                 return Err(JoinError::SeatTaken {
                     available: free_for(&occupied, &reserved, owner_ref),
-                })
+                });
             }
             None => {
                 // 有身份的入座优先兑现自己那条预留。
@@ -310,7 +348,7 @@ impl RoomHost {
                     None => {
                         return Err(JoinError::SeatTaken {
                             available: free_for(&occupied, &reserved, owner_ref),
-                        })
+                        });
                     }
                 }
             }
@@ -336,6 +374,11 @@ impl RoomHost {
     /// 该座位绑定的玩家（未带 token 入座的座位为 `None`）。
     pub async fn seat_owner(&self, seat: u8) -> Option<String> {
         self.owners.read().await.get(&seat).cloned()
+    }
+
+    /// 该座位所属队伍（按 RuleSet `seats.teams`）；规则集没有队伍信息时返回 `None`。
+    pub async fn team_of_seat(&self, seat: u8) -> Option<u8> {
+        self.room.lock().await.team_of_seat(seat)
     }
 
     /// 校验匿名座位的重连令牌（常量时间比较，避免按字节时序猜）。
@@ -957,11 +1000,25 @@ impl RoomHost {
                         self.closed.store(true, Ordering::Relaxed);
                         *self.closed_at.lock().unwrap_or_else(|p| p.into_inner()) =
                             Some(Instant::now());
+                        // 房间保留期过后会被回收，玩家与队伍快照必须在事件里带走，
+                        // 不能等持久化任务回头查房间。
+                        let owners = self.owners.read().await;
+                        let players = (0..SEATS)
+                            .map(|seat| {
+                                (
+                                    seat,
+                                    owners.get(&seat).cloned(),
+                                    room.team_of_seat(seat).unwrap_or(seat % 2),
+                                )
+                            })
+                            .collect();
+                        drop(owners);
                         self.record(StorageEvent::MatchEnded {
                             match_id: self.match_id.clone(),
                             winner_team: end.winner_team,
                             end_reason: end.reason.code_str(),
                             ended_at_ms: now,
+                            players,
                         });
                     }
                     Ok(StepOutcome::Waiting { .. }) | Err(_) => {}
@@ -1037,7 +1094,7 @@ impl RoomHost {
                 ranks: summary.ranks.clone(),
                 result_json: events::settle_json(summary),
                 levels_after: levels,
-                ruleset_version: gf_table_runtime::DEFAULT_RULESET_VERSION.to_owned(),
+                ruleset_version: self.ruleset_version.clone(),
                 started_at_ms: self.round_start_ms.load(Ordering::Relaxed),
                 ended_at_ms: crate::now_unix_ms(),
             },

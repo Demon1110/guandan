@@ -128,11 +128,13 @@ function cstr(ptr) {
 |---|---|---|
 | `gf_room_can_play(ptr,len)` | `{"ok","patternId","reason"}` | 预检一手牌，与 submit 同口径但不推进状态；"出牌"按钮判定源 |
 | `gf_room_legal()` | `[{"pass","patternId","cards"}]` | 当前行动座位合法动作集；"提示"/理牌按它选牌。tribute 相位返回 `{"pass":false,"tributeReturn":true,"cards":[card]}` |
-| `gf_room_plan()` | `{"ok","seat","score","singleCount","groups":[...]}` | `recommend` 最优整手拆分；bot 与"组牌建议"共用，不进 stateHash |
+| `gf_room_plan()` | `{"ok","seat","score","singleCount","groups":[...]}` | `recommend` 最优整手拆分（默认 `preserve-bomb`：保炸弹 > 少手数 > 高分，拆炸凑顺子会被否掉）；bot 与"组牌建议"共用，不进 stateHash |
 | `gf_l2_probe` / `gf_l0_probe` | JSON | bot 决策自证（仅当前行动座位） |
 | `gf_display_order(ptr,len,pat_ptr,pat_len,level_rank)` | `{"cards":[...]}` | 出牌展示排序（§10），纯函数不碰房间 |
 
-5.5 **bot 档位**（`gf_room_new_level` 第 4 参）：0=L0（合法集取最小牌）、1=L1（跟牌+留牌+基础配合）、2=L2（L1+按自然点数记牌与炸弹时机）、3=L3（L1+按**引擎合成牌力**记牌 + 队友配合：搭档控制牌/报牌更少让牌权、残局反压冲线）、4=L4（L3+**残局精确搜索**）。bot 决策只读 `view(seat)` + 合法集 + `BotContext(partner/partner_hand/own_hand)` + `HandPlan`，不读 `State`、不看他人手牌（信息隔离红线）。档位在发牌时绑定，开局后锁定。
+5.5 **bot 档位**（`gf_room_new_level` 第 4 参）：0=L0（合法集取最小牌）、1=L1（跟牌+留牌+基础配合）、2=L2（L1+按自然点数记牌与炸弹时机）、3=L3（L1+按**引擎合成牌力**记牌 + 队友配合：搭档控制牌/报牌更少让牌权、残局反压冲线）、4=L4（L3+**残局精确搜索**）。bot 决策只读 `view(seat)` + 合法集 + `BotContext(partner/partner_hand/own_hand/hand_counts)` + `HandPlan`，不读 `State`、不看他人手牌内容（信息隔离红线；`hand_counts` 只是各座剩余张数，牌桌公开可见）。档位在发牌时绑定，开局后锁定。
+
+5.5.2 **炸弹时机（L3/L4 共用，去"无脑炸"）**：无同型非炸牌可压时才评估开炸，优先级为——对手报牌 ≤3 必拦 > 枪不打四（对手 4 张不炸，很可能一手走完）> 炸七不炸八（7 张常见"三张+一炸"该炸、8 张结构未明再等）> 对手出炸弹/压到 J 以上 > 自己残局（≤8 张）搏一手 > 手牌 >12 张不扔弹 > 只有单炸且牌厚则保留。`hand_counts` 全 0（旧调用入口）时退化为不看张数的旧口径。
 
 5.5.1 **残局搜索（L4）口径**：各家手牌 ≤12 张启用；未见牌 = 全牌 − 弃牌堆 − 自己手牌，按各座剩余张数做确定性伪随机采样（4 副）；每副假想局跑完美信息 minimax（深度 5、节点预算 8000），按期望名次选动作。牌型/压制判定统一走 `gf_engine::endgame::PatternJudge`（复用 recognize/beats，不另写规则）。不进 `stateHash`、不改存档，同输入同输出。默认约 37ms/手（release），可在 `SearchConfig` 调算力档。
 

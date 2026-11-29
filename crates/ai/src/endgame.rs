@@ -65,7 +65,8 @@ impl Rng {
 
 /// 由公开牌集合派生稳定种子（与顺序无关的异或 + 加权，避免只换序就变采样）。
 fn seed_from_cards(cards: &[u16], level: Option<u8>) -> u32 {
-    let mut s = 0x9e37_79b9u32 ^ (level.unwrap_or(0) as u32) * 0x85eb_ca6b;
+    // wrapping_mul：level 较大时普通乘法在 debug 下会溢出 panic（wrapping 语义更稳）。
+    let mut s = 0x9e37_79b9u32 ^ (level.unwrap_or(0) as u32).wrapping_mul(0x85eb_ca6b);
     for &c in cards {
         let v = (c as u32).wrapping_mul(0x27d4_eb2d);
         s ^= v ^ (v >> 15);

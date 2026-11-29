@@ -141,7 +141,9 @@ pub(crate) fn choose(
     let last_is_bomb = view_scan::last_play_pattern_id(view)
         .map(|id| id.starts_with("bomb") || id == "joker-bomb")
         .unwrap_or(false);
-    follow(&plays, view, &hand, &last_cards, last_is_bomb, memory, plan)
+    follow(
+        &plays, view, &hand, &last_cards, last_is_bomb, memory, plan, ctx, seat,
+    )
 }
 
 /// 领出：优先多张牌型清手，同张数取牌力最小；炸弹留到最后。
@@ -185,6 +187,8 @@ fn follow(
     last_is_bomb: bool,
     memory: bool,
     plan: Option<&HandPlan>,
+    ctx: &BotContext,
+    seat: u8,
 ) -> Action {
     let need = last_cards.len();
     let candidates = same_shape(plays, need, plan);
@@ -222,19 +226,35 @@ fn follow(
         return best.clone();
     }
 
-    let last_top = last_cards.iter().copied().map(rank_of).max().unwrap_or(0);
-    // J(9) 以上视为「大牌」；对手已压大牌、或自己手牌 ≤8 张（该搏一手）才动炸弹。
-    let mut worth_bomb = last_is_bomb || last_top >= 9 || hand.len() <= 8;
-    if memory {
-        // 记牌档位：按自己手上的炸弹数决定是否值得开炸。
-        // 两个以上炸弹 → 更愿意（对手压 8 以上就开）；只剩一个且手牌还厚 → 留住。
-        let bombs = bomb_count_in_hand(hand);
-        if bombs >= 2 {
-            worth_bomb = last_is_bomb || last_top >= 7 || hand.len() <= 8;
-        } else if bombs == 1 && hand.len() > 14 && last_top < 11 {
-            worth_bomb = false;
-        }
-    }
+    // L2（记牌档）用引擎合成牌力位（级牌升到 A 上、王最大），避免把级牌当小牌；
+    // L1 仍用自然点数。两档共用同一套实战口诀（枪不打四/炸七不炸八/报牌必拦）。
+    let last_top = if memory {
+        let level = view_scan::round_level(view);
+        last_cards
+            .iter()
+            .copied()
+            .map(|c| crate::shape::synth_rank(rank_of(c), level))
+            .max()
+            .unwrap_or(0)
+    } else {
+        last_cards.iter().copied().map(rank_of).max().unwrap_or(0)
+    };
+    let bombs = bomb_count_in_hand(hand);
+    // memory=true 即 AI-L2（记牌档），启用"单炸保留"；L1 普通档不做这层保留。
+    let timing = if memory {
+        crate::bomb_timing::BombTiming::Full
+    } else {
+        crate::bomb_timing::BombTiming::Standard
+    };
+    let worth_bomb = crate::bomb_timing::worth_bomb(
+        ctx,
+        seat,
+        hand.len(),
+        bombs,
+        last_is_bomb,
+        last_top,
+        timing,
+    );
     if worth_bomb {
         if let Some(bomb) = plays
             .iter()

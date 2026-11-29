@@ -126,7 +126,21 @@ cargo clippy -p gf-server --all-targets -- -D warnings
 | `POST` | `/api/auth/login` | `{phone, code, clientVersion}` → `{token, refreshToken, expiresIn, playerId}`；首次校码自动建档；`clientVersion` 低于下限 `426 CLIENT_TOO_OLD`，码错/超期 `401 AUTH_INVALID`，账号被禁用 `403 ACCOUNT_DISABLED` |
 | `POST` | `/api/auth/refresh` | `{refreshToken}` → `{token, refreshToken, expiresIn}`；旧 refresh 即刻作废（单端轮换），失效 `401 AUTH_INVALID` |
 | `POST` | `/api/auth/logout` | 可选 `{refreshToken}`；带 `Authorization: Bearer <token>` → `{ok}`；撤 access，body 里带 refresh 时一并撤 |
-| `GET` | `/api/profile` | 需 `Authorization: Bearer <token>` → `{playerId, nickname, phoneTail4, stats}`；`stats` 在 PG 切片前恒为空表 |
+| `GET` | `/api/profile` | 需 `Authorization: Bearer <token>` → `{playerId, nickname, phoneTail4, stats}`；`stats` 为 `[{gameId, rankLevel, rating, placementLeft, ratingGames, roundsTotal, wins, updatedAt}]`，未接 PG 时为空数组 |
+| `GET` | `/api/history/matches` | 需 Bearer；`page`（默认 1）、`pageSize`（默认 20，1–50）→ `{items, total, page, pageSize}`；item 含 `matchId/gameId/matchType/winnerTeam/endReason/startedAt/endedAt/rounds` |
+| `GET` | `/api/leaderboard` | 公开；`gameId`（默认 `guandan`）、`limit`（默认 20，1–100）→ `{gameId, items:[{rank, playerId, nickname, rating, ratingGames, rankLevel}]}` |
+
+**M3 战绩 / 段位 / 排行榜（v1 最小口径，§5.13）**
+
+- 以**场次**结算，不按局。只有 `match_type = human-ranked` 且 `end_reason != aborted` 的场次写 `player_stat`；`human-casual` / `mixed` / `bot` 不写、不进榜。
+- 胜方 `rating += 1`，负方 `rating -= 1`，平局 0；初始 0，允许负分。`rating_games += 1`、`rounds_total += 本场局数`，胜方 `wins += 1`。
+- v1 `rank_level` 与 `placement_left` 固定为 0：`rank_level` 是初始档，定级落位随 v2；`placement_left` 不消耗。
+- 队伍归属从房间 RuleSet 的 `seats.teams` 取（`Room::team_of_seat`），不按座位奇偶猜；`MatchEnded` 事件直接带走 `(seat, playerId, team)` 快照，避免持久化任务回头查房间时房间已被回收。
+- 写段位与 `match_record` 结束标记在**同一 PG 事务**；重复的 `MatchEnded` 看到 `ended_at` 已落库即跳过，重试不会重复加减分。
+- 排行榜按 `rating DESC, rating_games DESC, player_id ASC`，只取 `rating_games > 0` 且账号 `status = active` 的玩家。
+- 无 PG 时三个接口都返回空表/空数组，不报错；账号接口的 PG 故障仍按 `503 STORAGE_UNAVAILABLE` 处理。
+- 只对上线后的新场次生效：M2 已结束的历史场次没有 `rating` 记录，不做自动回填；若要补历史，另开一次性对账脚本。
+
 
 - access 是 HS256 JWT（15 分钟），refresh 是 32 字节随机串（30 天），库里只存其 SHA-256。
 - 手机号规范化后取 `HMAC-SHA256(server_salt, phone)` 与尾号 4 位入库（`player_profile` 字段位），原文只在发码链路内存里出现。
@@ -153,14 +167,33 @@ cargo clippy -p gf-server --all-targets -- -D warnings
 | `GET` | `/api/admin/games` | 玩法配置（含只读的规则集版本、座位数） |
 | `PUT` | `/api/admin/games/guandan` | `{displayName, enabled, modes, nextDealMs}`；即时作用到建房与匹配 |
 | `GET` | `/api/admin/matches` | 已结束对局列表（PG 的 `match_record`） |
+| `GET` | `/api/admin/rulesets` | 规则注册表、当前全量/灰度/上一版发布态 |
+| `POST` | `/api/admin/rulesets` | `{version, sourceYaml}`；解析 + L1/L2 校验，失败拒绝入库 |
+| `POST` | `/api/admin/rulesets/{version}/dry-run` | 投递 L1–L4 异步任务，返回 `202` + `job` |
+| `GET` | `/api/admin/rulesets/dry-runs/{jobId}` | 轮询 dry-run：`running` / `done` / `failed` + 完整报告 |
+| `POST` | `/api/admin/rulesets/{version}/canary` | `{percent}`（1–50）；要求 L1–L4 零 finding |
+| `POST` | `/api/admin/rulesets/{version}/promote` | 切为全量；保留一层 `previousFull` |
+| `POST` | `/api/admin/rulesets/rollback` | 回滚到上一版；没有上一版则回内置经典 |
 | `GET` | `/api/admin/audits` | 最近 100 条后台写操作审计 |
 
 配置边界（M2 最小管理台）：
 
 - `enabled=false`：新房间/新匹配不放行（`403 GAME_DISABLED`），已有房间仍可重连收尾；
 - `modes` 只接受 `casual` / `ranked` / `mixed` 子集，关闭的模式建房/入队返回 `403 GAME_MODE_DISABLED`；
-- `nextDealMs` 限制 1s–10min，改后只影响之后新建的房间，已在跑的房间保留原节奏；
-- 规则集注册、dry-run、灰度/全量、回滚属设计 M3，本轮不做。
+- `nextDealMs` 限制 1s–10min，改后只影响之后新建的房间，已在跑的房间保留原节奏。
+
+规则发布（M3）：
+
+- 注册只跑 L1/L2，避免粘贴源码时同步跑 200 局；L3 可玩性 + L4 黄金回归由 dry-run 异步执行。
+- `canary` / `promote` 都要求 dry-run 报告 `canaryEligible=true`（四级全跑且零 finding），否则
+  `409 RULE_GATE_NOT_PASSED`。同一版本已有 dry-run 在跑时返回 `409 DRY_RUN_IN_PROGRESS`。
+- 建桌分流按进程内单调序号 `seq % 100 < canaryPercent`，命中灰度版本则用灰度，否则用全量；
+  两者都未配置时回落编译期内置经典。分流只发生一次，房间内不热切换。
+- `ruleset_version` 在建桌时锁定，后续结算行、快照与回放都用它；已在跑的房间不受发布/回滚影响。
+- 注册、dry-run、灰度、全量、回滚分别写 `ruleset.register`、`ruleset.dry_run`、
+  `ruleset.canary`、`ruleset.promote`、`ruleset.rollback` 审计；注册失败也留
+  `ruleset.register_failed`，detail 带阶段与 findings。
+- 注册表与发布态写 `ruleset_registry` / `ruleset_deploy`；没有 PG 时只在内存生效，重启丢失。
 
 没有 PG 时：用户列表/启停走 `Auth` 内存档案，玩法配置走 `AdminState` 默认值（改动不落盘，
 重启丢失），对局列表为空。审计先写 PG，失败只记日志，不阻断已经生效的管理动作。
@@ -183,15 +216,15 @@ cargo clippy -p gf-server --all-targets -- -D warnings
 
 | 变量 | 落点 |
 | --- | --- |
-| `[database].url` | 启动时执行 `migrations/0001_init.sql` + `0002_auth.sql`（幂等）；写 `player_profile`、`player_refresh_token`、`access_revocation`、`match_record`、`round_record`、`settlement_event` |
+| `[database].url` | 启动时执行 `migrations/0001_init.sql` + `0002_auth.sql` + `0003_admin.sql` + `0004_ruleset.sql`（幂等）；写 `player_profile`、`player_refresh_token`、`access_revocation`、`match_record`、`round_record`、`settlement_event`、`ruleset_registry`、`ruleset_deploy` |
 | `[redis].url` | `room:{matchId}:snapshot`（按 `snapshot_interval_ms` 刷新、`snapshot_ttl_ms` 过期）、`room:{matchId}:actions`（Stream，`MAXLEN ~ actions_max_len`）、`match:queue:{gameId}`（zset 镜像） |
 
 - 落库发生在房间之外的独立任务里：`RoomHost` 只把「结算 / 场次终止」两类事实投进
   `mpsc`，房间锁从不 `await` 数据库；`App` 侧补座位归属（`player_id`）后写 PG。
 - 一局落库在同一事务里先插 `settlement_event` 再写 `round_record`（§6.6 的结算计数口径），
   两条都 `ON CONFLICT DO NOTHING`，重放同一局不会写出两条战绩。
-- `round_record.players` 形如 `[{seat, player_id, rank}]`；匿名入座 `player_id` 为 `null`，
-  等 `GF_REQUIRE_AUTH` 全面打开后才会全是有值。
+- `round_record.players` 形如 `[{seat, player_id, rank, team}]`；匿名入座 `player_id` 为 `null`。
+  旧场次没有 `team`，战绩接口对应返回 `playerTeam: null`，前端退化为「胜方 N」。
 - `round_record.started_at / ended_at` 用 epoch 毫秒（`bigint`），不用 PG 的时区类型。
 - 账号态在 `App::attach_store` 时回灌：`player_profile` 全量、未过期 `player_refresh_token` 与
   `access_revocation`；`playerId` 序号按已有 `p-xxxxxxxx` 最大值恢复，重启后不会重复发号。

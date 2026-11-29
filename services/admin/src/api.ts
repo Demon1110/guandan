@@ -2,9 +2,13 @@ import type {
     AdminSession,
     AdminUser,
     AuditEntry,
+    DryRunJob,
     GameSetting,
     MatchPage,
     Overview,
+    RuleDeploy,
+    RulesPage,
+    RuleVersion,
     UserPage,
     UserStatus,
 } from "./types";
@@ -15,12 +19,14 @@ const API_BASE = (import.meta.env.VITE_API_BASE ?? "/api").replace(/\/$/, "");
 export class ApiError extends Error {
   readonly status: number;
   readonly reason: string;
+  readonly payload: unknown;
 
-  constructor(status: number, reason: string, message: string) {
+  constructor(status: number, reason: string, message: string, payload: unknown = null) {
     super(message);
     this.name = "ApiError";
     this.status = status;
     this.reason = reason;
+    this.payload = payload;
   }
 }
 
@@ -84,7 +90,7 @@ async function request<T>(path: string, options: RequestOptions = {}): Promise<T
       clearToken();
       window.dispatchEvent(new CustomEvent("gf-admin-unauthorized"));
     }
-    throw new ApiError(response.status, reason, describeError(response.status, reason));
+    throw new ApiError(response.status, reason, describeError(response.status, reason), payload);
   }
   return payload as T;
 }
@@ -111,6 +117,34 @@ function describeError(status: number, reason: string): string {
       return "玩法不存在。";
     case "STORAGE_UNAVAILABLE":
       return "存储层暂时不可用，请稍后重试。";
+    case "RULE_VERSION_INVALID":
+      return "版本号需为 1–64 位，只允许字母、数字、点、下划线与短横线。";
+    case "RULE_VERSION_EXISTS":
+      return "该版本号已注册，请换一个版本号后重新提交。";
+    case "RULE_YAML_INVALID":
+      return "规则集 YAML 解析失败，请检查结构或字段拼写。";
+    case "RULE_SOURCE_INVALID":
+      return "规则集源码为空或超过 512 KB。";
+    case "RULESET_SEATS_MISMATCH":
+      return "规则集座位数必须与服务端四人桌一致。";
+    case "RULE_VALIDATION_FAILED":
+      return "规则集未通过 L1/L2 校验，已拒绝注册。";
+    case "RULE_VERSION_NOT_FOUND":
+      return "规则集版本不存在，可能已被其他操作改变。";
+    case "RULE_GATE_NOT_PASSED":
+      return "该版本尚未通过 L1–L4 dry-run，不能灰度或全量。";
+    case "RULE_ALREADY_FULL":
+      return "该版本已经是当前全量版本。";
+    case "RULE_RETIRED":
+      return "该版本已下线，不能再灰度或全量；请基于它注册新版本。";
+    case "CANARY_PERCENT_INVALID":
+      return "灰度比例需在 1%–50% 之间。";
+    case "NOTHING_TO_ROLLBACK":
+      return "当前没有可回滚的规则集发布记录。";
+    case "DRY_RUN_IN_PROGRESS":
+      return "该版本已有 dry-run 在跑，请等它结束。";
+    case "DRY_RUN_NOT_FOUND":
+      return "dry-run 任务不存在或服务端已重启，报告已丢失。";
     default:
       if (status === 401) return "登录已失效，请重新登录。";
       if (status === 503) return "服务暂不可用，请稍后重试。";
@@ -159,6 +193,52 @@ export const adminApi = {
 
   matches(page: number, pageSize: number): Promise<MatchPage> {
     return request("/admin/matches", { query: { page, pageSize } });
+  },
+
+  rulesets(): Promise<RulesPage> {
+    return request("/admin/rulesets");
+  },
+
+  registerRule(
+    version: string,
+    sourceYaml: string,
+  ): Promise<{ ok: boolean; rule: RuleVersion }> {
+    return request("/admin/rulesets", {
+      method: "POST",
+      body: { version, sourceYaml },
+    });
+  },
+
+  dryRunRule(version: string): Promise<{ ok: boolean; job: DryRunJob }> {
+    return request(`/admin/rulesets/${encodeURIComponent(version)}/dry-run`, {
+      method: "POST",
+    });
+  },
+
+  dryRunJob(jobId: string): Promise<{ ok: boolean; job: DryRunJob }> {
+    return request(`/admin/rulesets/dry-runs/${encodeURIComponent(jobId)}`);
+  },
+
+  canaryRule(
+    version: string,
+    percent: number,
+  ): Promise<{ ok: boolean; rule: RuleVersion; deploy: RuleDeploy }> {
+    return request(`/admin/rulesets/${encodeURIComponent(version)}/canary`, {
+      method: "POST",
+      body: { percent },
+    });
+  },
+
+  promoteRule(
+    version: string,
+  ): Promise<{ ok: boolean; rule: RuleVersion; deploy: RuleDeploy }> {
+    return request(`/admin/rulesets/${encodeURIComponent(version)}/promote`, {
+      method: "POST",
+    });
+  },
+
+  rollbackRules(): Promise<{ ok: boolean; deploy: RuleDeploy; activeFullVersion: string }> {
+    return request("/admin/rulesets/rollback", { method: "POST" });
   },
 
   audits(): Promise<{ items: AuditEntry[] }> {

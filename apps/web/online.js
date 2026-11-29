@@ -35,6 +35,19 @@ const SESSION_KEY = 'gf.online.table';
 const TOKEN_KEY = 'gf.online.token';
 const REFRESH_KEY = 'gf.online.refresh';
 const BASE_KEY = 'gf.online.base';
+const HISTORY_PAGE_SIZE = 10;
+
+const MATCH_TYPE_LABELS = {
+  'human-ranked': '排位',
+  'human-casual': '休闲',
+  'mixed': '混编',
+  'bot': '人机',
+};
+const END_REASON_LABELS = {
+  'passed-a': '过 A',
+  'round-limit': '达安全上限',
+  'aborted': '中止',
+};
 
 const $ = (id) => document.getElementById(id);
 const textMap = (msg) => ({
@@ -78,6 +91,9 @@ const state = {
   requestSeq: 0,
   code: '',
   connected: false,
+  historyPage: 0,
+  historyTotal: 0,
+  historyItems: [],
 };
 
 // ---------- 基础 ----------
@@ -454,6 +470,7 @@ async function loadProfile() {
   if (!state.token) {
     $('auth-me').classList.add('hidden');
     $('auth-guest').classList.remove('hidden');
+    resetProfilePanels();
     return;
   }
   try {
@@ -462,6 +479,8 @@ async function loadProfile() {
     $('auth-me').classList.remove('hidden');
     $('auth-player').textContent = p.nickname || p.playerId;
     $('auth-expire').textContent = p.phoneTail4 ? `尾号 ${p.phoneTail4} · ${p.playerId}` : p.playerId;
+    renderProfileStats(p);
+    await loadHistory(true);
   } catch {
     state.token = '';
     state.refreshToken = '';
@@ -469,6 +488,174 @@ async function loadProfile() {
     localStorage.removeItem(REFRESH_KEY);
     $('auth-me').classList.add('hidden');
     $('auth-guest').classList.remove('hidden');
+    resetProfilePanels();
+  }
+}
+
+function resetProfilePanels() {
+  state.historyPage = 0;
+  state.historyTotal = 0;
+  state.historyItems = [];
+  $('profile-guest').classList.remove('hidden');
+  $('profile-body').classList.add('hidden');
+  $('profile-summary').replaceChildren();
+  $('profile-matches').replaceChildren();
+  $('profile-empty').classList.add('hidden');
+  $('profile-count').textContent = '';
+  $('profile-more').classList.add('hidden');
+}
+
+function renderProfileStats(p) {
+  const stats = Array.isArray(p.stats) ? p.stats : [];
+  const stat = stats.find((item) => item.gameId === 'guandan') || stats[0] || null;
+  $('profile-guest').classList.add('hidden');
+  $('profile-body').classList.remove('hidden');
+  const box = $('profile-summary');
+  box.replaceChildren();
+  if (!stat) {
+    $('profile-note').textContent = '账号已登录，但还没有排位统计；打完一整场排位后生成。';
+    $('profile-empty').classList.remove('hidden');
+    $('profile-count').textContent = '';
+    $('profile-more').classList.add('hidden');
+    $('profile-matches').replaceChildren();
+    return;
+  }
+  const rating = Number(stat.rating || 0);
+  const tiles = [
+    ['段位分', rating > 0 ? `+${rating}` : String(rating), rating > 0 ? 'positive' : rating < 0 ? 'negative' : ''],
+    ['排位场次', String(stat.ratingGames || 0), ''],
+    ['胜场', String(stat.wins || 0), ''],
+    ['累计局数', String(stat.roundsTotal || 0), ''],
+  ];
+  for (const [label, value, tone] of tiles) {
+    const cell = document.createElement('div');
+    cell.className = 'stat';
+    const caption = document.createElement('span');
+    caption.textContent = label;
+    const number = document.createElement('b');
+    number.textContent = value;
+    if (tone) number.className = tone;
+    cell.append(caption, number);
+    box.append(cell);
+  }
+  $('profile-note').textContent = `段位档 Lv.${stat.rankLevel ?? 0} · 定级落位随 v2；排位分允许为负。`;
+  $('profile-empty').classList.toggle('hidden', state.historyItems.length > 0);
+}
+
+function formatTime(ms) {
+  if (!ms) return '—';
+  try {
+    return new Intl.DateTimeFormat('zh-CN', {
+      month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false,
+    }).format(new Date(ms));
+  } catch {
+    return '—';
+  }
+}
+
+function matchResult(match) {
+  if (match.endReason === 'aborted') return { label: '中止', tone: 'draw' };
+  if (match.winnerTeam === null || match.winnerTeam === undefined) return { label: '平局', tone: 'draw' };
+  if (match.playerTeam === null || match.playerTeam === undefined) {
+    return { label: `胜方 ${match.winnerTeam + 1}`, tone: 'draw' };
+  }
+  if (match.playerTeam === match.winnerTeam) return { label: '胜', tone: 'win' };
+  return { label: '负', tone: 'lose' };
+}
+
+function renderHistory() {
+  const box = $('profile-matches');
+  box.replaceChildren();
+  if (!state.historyItems.length) {
+    $('profile-empty').classList.remove('hidden');
+    $('profile-count').textContent = '';
+    $('profile-more').classList.add('hidden');
+    return;
+  }
+  $('profile-empty').classList.add('hidden');
+  for (const match of state.historyItems) {
+    const row = document.createElement('div');
+    row.className = 'match-row';
+    row.title = `${match.matchId} · ${END_REASON_LABELS[match.endReason] || match.endReason || '未知结束原因'}`;
+    const time = document.createElement('time');
+    time.textContent = formatTime(match.startedAt);
+    const main = document.createElement('div');
+    main.className = 'match-main';
+    main.textContent = MATCH_TYPE_LABELS[match.matchType] || match.matchType || '对局';
+    const detail = document.createElement('span');
+    detail.textContent = ` · ${match.rounds || 0} 局`;
+    main.append(detail);
+    const result = matchResult(match);
+    const tag = document.createElement('span');
+    tag.className = `result-tag ${result.tone}`;
+    tag.textContent = result.label;
+    const rounds = document.createElement('span');
+    rounds.className = 'match-rounds';
+    rounds.textContent = `${match.rounds || 0} 局`;
+    row.append(time, main, tag, rounds);
+    box.append(row);
+  }
+  $('profile-count').textContent = `已显示 ${state.historyItems.length} / ${state.historyTotal} 场`;
+  $('profile-more').classList.toggle('hidden', state.historyItems.length >= state.historyTotal);
+}
+
+async function loadHistory(reset = false) {
+  if (!state.token) return;
+  if (reset) {
+    state.historyPage = 0;
+    state.historyItems = [];
+    state.historyTotal = 0;
+  }
+  const page = state.historyPage + 1;
+  try {
+    const body = await api(`/api/history/matches?page=${page}&pageSize=${HISTORY_PAGE_SIZE}`);
+    state.historyPage = page;
+    state.historyTotal = Number(body.total || 0);
+    state.historyItems = reset
+      ? (body.items || [])
+      : state.historyItems.concat(body.items || []);
+    renderHistory();
+  } catch (err) {
+    $('profile-matches').replaceChildren();
+    $('profile-count').textContent = err.message;
+    $('profile-more').classList.add('hidden');
+  }
+}
+
+async function loadLeaderboard() {
+  const box = $('leaderboard');
+  try {
+    const body = await api('/api/leaderboard?gameId=guandan&limit=10');
+    const items = body.items || [];
+    box.replaceChildren();
+    if (!items.length) {
+      box.innerHTML = '<div class="empty"><strong>暂无排位数据</strong><p>接入 PG 后，完成排位场才会进榜。</p></div>';
+      return;
+    }
+    for (const item of items) {
+      const row = document.createElement('div');
+      row.className = 'leader-row' + (item.rank <= 3 ? ' top' : '');
+      const rank = document.createElement('span');
+      rank.className = 'rank';
+      rank.textContent = `#${item.rank}`;
+      const name = document.createElement('div');
+      name.className = 'leader-name';
+      name.textContent = item.nickname || item.playerId;
+      const sub = document.createElement('span');
+      sub.textContent = `${item.ratingGames || 0} 场 · Lv.${item.rankLevel ?? 0}`;
+      name.append(sub);
+      const rating = document.createElement('span');
+      rating.className = 'leader-rating' + (item.rating < 0 ? ' negative' : '');
+      rating.textContent = item.rating > 0 ? `+${item.rating}` : String(item.rating || 0);
+      row.append(rank, name, rating);
+      box.append(row);
+    }
+  } catch (err) {
+    box.innerHTML = '';
+    const empty = document.createElement('div');
+    empty.className = 'empty';
+    empty.innerHTML = `<strong>排行榜读取失败</strong><p>${err.message}</p>`;
+    box.append(empty);
   }
 }
 
@@ -893,6 +1080,10 @@ function leaveTable(silent = false) {
   state.view = null;
   state.lastPlay = null;
   if (!silent) notice('已离开牌桌。');
+  if (!silent && state.token) {
+    loadProfile();
+    loadLeaderboard();
+  }
 }
 
 // ---------- 事件绑定 ----------
@@ -905,6 +1096,12 @@ function bind() {
   $('auth-send').addEventListener('click', sendCode);
   $('auth-form').addEventListener('submit', login);
   $('auth-logout').addEventListener('click', logout);
+  $('profile-refresh').addEventListener('click', () => {
+    loadProfile();
+    loadLeaderboard();
+  });
+  $('leader-refresh').addEventListener('click', loadLeaderboard);
+  $('profile-more').addEventListener('click', () => loadHistory(false));
 
   $('create-casual').addEventListener('click', () => createRoom('casual'));
   $('create-ranked').addEventListener('click', () => createRoom('ranked'));
@@ -957,6 +1154,7 @@ function recoverSession() {
 bind();
 loadProfile();
 loadGames();
+loadLeaderboard();
 recoverSession();
 
 state.heartbeatTimer = setInterval(() => {

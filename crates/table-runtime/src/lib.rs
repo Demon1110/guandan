@@ -19,9 +19,9 @@ pub use recovery::{
     ReconnectDecision, RecoveryOutcome, RoomSnapshotState, RECONNECT_BUFFER_CAPACITY,
 };
 pub use room::{
-    normalize_action, replay, AutoAction, AutoReason, BotContext, BotPolicy, HandPlan,
-    HandPlanCard, HandPlanGroup, PlayerKind, PlayerStatus, ReconnectPlan, ReplayedStep, Room,
-    RoomConfig, RoomError, SettleSummary, StepOutcome, DEFAULT_GRACE_MS, DEFAULT_OFFLINE_ALL_MS,
-    DEFAULT_RULESET_VERSION, DEFAULT_TURN_MS, classic_judge,
+    classic_judge, normalize_action, replay, AutoAction, AutoReason, BotContext, BotPolicy,
+    HandPlan, HandPlanCard, HandPlanGroup, PlayerKind, PlayerStatus, ReconnectPlan, ReplayedStep,
+    Room, RoomConfig, RoomError, SettleSummary, StepOutcome, DEFAULT_GRACE_MS,
+    DEFAULT_OFFLINE_ALL_MS, DEFAULT_RULESET_VERSION, DEFAULT_TURN_MS,
 };
 pub use snapshot::{CodecError, RoomSnapshotWire};

@@ -6,6 +6,7 @@ import GamesView from "./views/GamesView.vue";
 import LoginView from "./views/LoginView.vue";
 import MatchesView from "./views/MatchesView.vue";
 import OverviewView from "./views/OverviewView.vue";
+import RulesView from "./views/RulesView.vue";
 import UsersView from "./views/UsersView.vue";
 
 const router = createRouter({
@@ -38,6 +39,12 @@ const router = createRouter({
           name: "games",
           component: GamesView,
           meta: { title: "玩法配置" },
+        },
+        {
+          path: "rules",
+          name: "rules",
+          component: RulesView,
+          meta: { title: "规则发布" },
         },
         {
           path: "matches",

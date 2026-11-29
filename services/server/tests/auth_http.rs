@@ -321,6 +321,34 @@ async fn logout_without_body_keeps_access_only_contract() {
 }
 
 #[tokio::test]
+async fn history_requires_auth_and_leaderboard_is_public() {
+    let app = make_app();
+    let token = token_of(&app, PHONE_A).await;
+
+    let (status, body) = call(&app, "GET", "/api/history/matches", None, None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(body["reason"], "AUTH_INVALID");
+
+    let (status, body) = call(
+        &app,
+        "GET",
+        "/api/history/matches?page=1&pageSize=5",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["items"], json!([]), "未接 PG 时战绩必须为空表");
+    assert_eq!(body["page"], 1);
+    assert_eq!(body["pageSize"], 5);
+
+    let (status, body) = call(&app, "GET", "/api/leaderboard?gameId=guandan", None, None).await;
+    assert_eq!(status, StatusCode::OK, "排行榜是公开只读接口");
+    assert_eq!(body["gameId"], "guandan");
+    assert_eq!(body["items"], json!([]), "未接 PG 时排行榜为空表");
+}
+
+#[tokio::test]
 async fn require_auth_gates_lobby_and_binds_seats() {
     let app = App::new(ServerConfig {
         require_auth: true,

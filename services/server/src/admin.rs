@@ -18,14 +18,17 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, patch, put};
+use axum::routing::{get, patch, post, put};
 use axum::{Json, Router};
+use gf_engine::contract::{Level, Validation};
+use gf_engine::ruleset::{from_yaml, validate};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::sync::{Mutex, RwLock};
 
 use crate::auth::Profile;
 use crate::lobby::Mode;
+use crate::store::{RuleDeployRow, RuleVersionRow};
 use crate::{now_unix_ms, App};
 
 /// 玩法配置默认值（掼蛋 v1 只有这一款，game_id 固定）。
@@ -62,6 +65,105 @@ impl GameSetting {
     pub fn mode_enabled(&self, mode: Mode) -> bool {
         self.enabled && self.modes.iter().any(|m| m == mode.as_str())
     }
+}
+
+/// 已注册的规则集版本。
+///
+/// `source_yaml` 是草稿态源码（不含 `version` 键）；`validation` 是最近一次
+/// 校验报告，`canaryEligible` 表示 L1–L4 全跑且零 finding，只有它为真才允许灰度。
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RuleVersion {
+    pub version: String,
+    pub ruleset_id: String,
+    pub source_yaml: String,
+    /// `draft` / `canary` / `full` / `retired`。
+    pub status: String,
+    pub canary_percent: u8,
+    pub validation: Value,
+    pub created_at_ms: u64,
+    pub updated_at_ms: u64,
+}
+
+impl RuleVersion {
+    pub fn canary_eligible(&self) -> bool {
+        self.validation
+            .get("canaryEligible")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+    }
+}
+
+impl From<RuleVersionRow> for RuleVersion {
+    fn from(row: RuleVersionRow) -> Self {
+        let validation = serde_json::from_str(&row.validation_json).unwrap_or_else(|_| json!({}));
+        Self {
+            version: row.version,
+            ruleset_id: row.ruleset_id,
+            source_yaml: row.source_yaml,
+            status: row.status,
+            canary_percent: row.canary_percent.clamp(0, 100) as u8,
+            validation,
+            created_at_ms: row.created_at_ms,
+            updated_at_ms: row.updated_at_ms,
+        }
+    }
+}
+
+/// 规则集发布态。`full_version = None` 表示沿用编译期内置经典规则集。
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RuleDeploy {
+    pub full_version: Option<String>,
+    pub canary_version: Option<String>,
+    pub canary_percent: u8,
+    pub previous_full: Option<String>,
+    pub updated_at_ms: u64,
+}
+
+impl From<RuleDeployRow> for RuleDeploy {
+    fn from(row: RuleDeployRow) -> Self {
+        Self {
+            full_version: row.full_version,
+            canary_version: row.canary_version,
+            canary_percent: row.canary_percent.clamp(0, 100) as u8,
+            previous_full: row.previous_full,
+            updated_at_ms: row.updated_at_ms,
+        }
+    }
+}
+
+impl RuleDeploy {
+    pub fn row(&self) -> RuleDeployRow {
+        RuleDeployRow {
+            full_version: self.full_version.clone(),
+            canary_version: self.canary_version.clone(),
+            canary_percent: self.canary_percent as i32,
+            previous_full: self.previous_full.clone(),
+            updated_at_ms: self.updated_at_ms,
+        }
+    }
+}
+
+/// 当前进程里参与分流的一条规则集；建桌时按灰度比例选它。
+#[derive(Clone, Debug)]
+pub struct ActiveRuleset {
+    pub version: String,
+    pub yaml: String,
+}
+
+/// 异步 dry-run 任务；L3 要跑 200 局，不能挂在 HTTP 请求里等。
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DryRunJob {
+    pub job_id: String,
+    pub version: String,
+    /// `running` / `done` / `failed`。
+    pub status: String,
+    pub started_at_ms: u64,
+    pub finished_at_ms: Option<u64>,
+    pub validation: Option<Value>,
+    pub error: Option<String>,
 }
 
 /// 后台写操作审计。
@@ -101,12 +203,18 @@ pub struct AdminMatchRow {
     pub ended_at_ms: Option<u64>,
 }
 
-/// 进程级后台状态：配置热缓存 + 审计内存副本。
+/// 进程级后台状态：配置热缓存 + 审计内存副本 + 规则注册/发布态。
 #[derive(Debug)]
 pub struct AdminState {
     setting: RwLock<GameSetting>,
     audits: Mutex<Vec<AdminAudit>>,
     audit_seq: AtomicU64,
+    rulesets: RwLock<Vec<RuleVersion>>,
+    deploy: RwLock<RuleDeploy>,
+    /// 建桌序号；灰度按 `seq % 100 < percent` 分流，避免每个房间抽样抖动。
+    room_seq: AtomicU64,
+    dry_runs: Mutex<Vec<DryRunJob>>,
+    dry_seq: AtomicU64,
 }
 
 impl Default for AdminState {
@@ -115,6 +223,11 @@ impl Default for AdminState {
             setting: RwLock::new(GameSetting::default()),
             audits: Mutex::new(Vec::new()),
             audit_seq: AtomicU64::new(1),
+            rulesets: RwLock::new(Vec::new()),
+            deploy: RwLock::new(RuleDeploy::default()),
+            room_seq: AtomicU64::new(1),
+            dry_runs: Mutex::new(Vec::new()),
+            dry_seq: AtomicU64::new(1),
         }
     }
 }
@@ -144,6 +257,147 @@ impl AdminState {
 
     pub async fn replace_setting(&self, setting: GameSetting) {
         *self.setting.write().await = setting;
+    }
+
+    /// 启动时恢复规则注册表与发布态。
+    pub async fn restore_rules(&self, rulesets: Vec<RuleVersion>, deploy: RuleDeploy) {
+        *self.rulesets.write().await = rulesets;
+        *self.deploy.write().await = deploy;
+    }
+
+    pub async fn rulesets(&self) -> Vec<RuleVersion> {
+        self.rulesets.read().await.clone()
+    }
+
+    pub async fn deploy(&self) -> RuleDeploy {
+        self.deploy.read().await.clone()
+    }
+
+    pub async fn rule(&self, version: &str) -> Option<RuleVersion> {
+        self.rulesets
+            .read()
+            .await
+            .iter()
+            .find(|rule| rule.version == version)
+            .cloned()
+    }
+
+    /// 注册/更新一条规则；调用方已完成去重与校验。
+    pub async fn put_rule(&self, rule: RuleVersion) {
+        let mut rules = self.rulesets.write().await;
+        match rules.iter_mut().find(|item| item.version == rule.version) {
+            Some(item) => *item = rule,
+            None => rules.insert(0, rule),
+        }
+    }
+
+    /// 只更新某条规则的校验结果与可选状态，避免整体覆盖调用方没读到的字段。
+    pub async fn update_rule_validation(
+        &self,
+        version: &str,
+        validation: Value,
+        updated_at_ms: u64,
+    ) -> Option<RuleVersion> {
+        let mut rules = self.rulesets.write().await;
+        let rule = rules.iter_mut().find(|item| item.version == version)?;
+        rule.validation = validation;
+        rule.updated_at_ms = updated_at_ms;
+        Some(rule.clone())
+    }
+
+    pub async fn set_rule_status(
+        &self,
+        version: &str,
+        status: &str,
+        canary_percent: u8,
+        updated_at_ms: u64,
+    ) -> Option<RuleVersion> {
+        let mut rules = self.rulesets.write().await;
+        let rule = rules.iter_mut().find(|item| item.version == version)?;
+        rule.status = status.to_owned();
+        rule.canary_percent = canary_percent;
+        rule.updated_at_ms = updated_at_ms;
+        Some(rule.clone())
+    }
+
+    pub async fn replace_deploy(&self, deploy: RuleDeploy) {
+        *self.deploy.write().await = deploy;
+    }
+
+    /// 为某个版本领取一个 dry-run 任务号；同一版本已有任务在跑时返回 `None`。
+    pub async fn start_dry_run(&self, version: &str) -> Option<DryRunJob> {
+        let mut jobs = self.dry_runs.lock().await;
+        if jobs
+            .iter()
+            .any(|job| job.status == "running" && job.version == version)
+        {
+            return None;
+        }
+        let seq = self.dry_seq.fetch_add(1, Ordering::Relaxed);
+        let job = DryRunJob {
+            job_id: format!("dry-{}-{seq}", now_unix_ms()),
+            version: version.to_owned(),
+            status: "running".to_owned(),
+            started_at_ms: now_unix_ms(),
+            finished_at_ms: None,
+            validation: None,
+            error: None,
+        };
+        jobs.insert(0, job.clone());
+        jobs.truncate(50);
+        Some(job)
+    }
+
+    pub async fn finish_dry_run(
+        &self,
+        job_id: &str,
+        validation: Option<Value>,
+        error: Option<String>,
+    ) {
+        let mut jobs = self.dry_runs.lock().await;
+        if let Some(job) = jobs.iter_mut().find(|job| job.job_id == job_id) {
+            job.status = if error.is_some() { "failed" } else { "done" }.to_owned();
+            job.finished_at_ms = Some(now_unix_ms());
+            job.validation = validation;
+            job.error = error;
+        }
+    }
+
+    pub async fn dry_run_job(&self, job_id: &str) -> Option<DryRunJob> {
+        self.dry_runs
+            .lock()
+            .await
+            .iter()
+            .find(|job| job.job_id == job_id)
+            .cloned()
+    }
+
+    /// 建桌分流：灰度命中返回灰度版本，否则返回全量版本，都未配置则返回 `None`
+    /// （调用方回落编译期内置经典规则集）。
+    ///
+    /// 分流键是进程内单调递增的建桌序号，房间创建一次只取一次，不在牌局中漂移。
+    pub async fn pick_ruleset(&self) -> Option<ActiveRuleset> {
+        let seq = self.room_seq.fetch_add(1, Ordering::Relaxed);
+        let deploy = self.deploy.read().await.clone();
+        let rules = self.rulesets.read().await;
+        if let Some(version) = deploy.canary_version.as_deref() {
+            if deploy.canary_percent > 0 && (seq % 100) < u64::from(deploy.canary_percent) {
+                if let Some(rule) = rules.iter().find(|item| item.version == version) {
+                    return Some(ActiveRuleset {
+                        version: rule.version.clone(),
+                        yaml: rule.source_yaml.clone(),
+                    });
+                }
+            }
+        }
+        let version = deploy.full_version.as_deref()?;
+        rules
+            .iter()
+            .find(|item| item.version == version)
+            .map(|rule| ActiveRuleset {
+                version: rule.version.clone(),
+                yaml: rule.source_yaml.clone(),
+            })
     }
 
     /// 启动时从 PG 恢复最近审计（DB 读失败时保持空表）。
@@ -200,6 +454,18 @@ pub fn router() -> Router<std::sync::Arc<App>> {
         .route("/api/admin/games/{game_id}", put(update_game))
         .route("/api/admin/matches", get(matches))
         .route("/api/admin/audits", get(audits))
+        .route(
+            "/api/admin/rulesets",
+            get(list_rulesets).post(register_ruleset),
+        )
+        .route("/api/admin/rulesets/{version}/dry-run", post(start_dry_run))
+        .route("/api/admin/rulesets/dry-runs/{job_id}", get(get_dry_run))
+        .route("/api/admin/rulesets/{version}/canary", post(canary_ruleset))
+        .route(
+            "/api/admin/rulesets/{version}/promote",
+            post(promote_ruleset),
+        )
+        .route("/api/admin/rulesets/rollback", post(rollback_ruleset))
 }
 
 /// 管理令牌校验：空令牌 = 后台关闭；缺失/不符统一 401。
@@ -258,7 +524,7 @@ async fn session(State(app): State<std::sync::Arc<App>>, headers: HeaderMap) -> 
     Json(json!({
         "ok": true,
         "gameId": DEFAULT_GAME_ID,
-        "rulesetVersion": gf_table_runtime::DEFAULT_RULESET_VERSION,
+        "rulesetVersion": active_ruleset_version(&app).await,
         "serverTimeMs": now_unix_ms(),
     }))
     .into_response()
@@ -607,20 +873,28 @@ async fn games(
     {
         return Json(json!({"items": []})).into_response();
     }
-    Json(json!({"items": [game_view(&setting)]})).into_response()
+    Json(json!({"items": [game_view(&setting, &active_ruleset_version(&app).await)]})).into_response()
 }
 
-fn game_view(setting: &GameSetting) -> Value {
+fn game_view(setting: &GameSetting, ruleset_version: &str) -> Value {
     json!({
         "gameId": setting.game_id,
         "displayName": setting.display_name,
         "enabled": setting.enabled,
         "modes": setting.modes,
         "nextDealMs": setting.next_deal_ms,
-        "rulesetVersion": gf_table_runtime::DEFAULT_RULESET_VERSION,
+        "rulesetVersion": ruleset_version,
         "seats": crate::host::SEATS,
         "updatedAtMs": setting.updated_at_ms,
     })
+}
+
+pub(crate) async fn active_ruleset_version(app: &App) -> String {
+    app.admin
+        .deploy()
+        .await
+        .full_version
+        .unwrap_or_else(|| gf_table_runtime::DEFAULT_RULESET_VERSION.to_owned())
 }
 
 #[derive(Deserialize)]
@@ -701,7 +975,8 @@ async fn update_game(
         )
         .await;
     persist_audit(&app, &audit).await;
-    Json(json!({"ok": true, "game": game_view(&setting)})).into_response()
+    Json(json!({"ok": true, "game": game_view(&setting, &active_ruleset_version(&app).await)}))
+        .into_response()
 }
 
 #[derive(Deserialize)]
@@ -752,6 +1027,565 @@ async fn matches(
         .collect();
     Json(json!({"items": items, "total": total, "page": page, "pageSize": page_size}))
         .into_response()
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RegisterRuleRequest {
+    version: String,
+    source_yaml: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CanaryRuleRequest {
+    percent: u8,
+}
+
+async fn list_rulesets(State(app): State<std::sync::Arc<App>>, headers: HeaderMap) -> Response {
+    if let Err(resp) = check_admin(&app, &headers) {
+        return *resp;
+    }
+    let deploy = app.admin.deploy().await;
+    let active_full = deploy
+        .full_version
+        .clone()
+        .unwrap_or_else(|| gf_table_runtime::DEFAULT_RULESET_VERSION.to_owned());
+    Json(json!({
+        "items": app.admin.rulesets().await,
+        "deploy": deploy,
+        "builtinVersion": gf_table_runtime::DEFAULT_RULESET_VERSION,
+        "activeFullVersion": active_full,
+    }))
+    .into_response()
+}
+
+async fn register_ruleset(
+    State(app): State<std::sync::Arc<App>>,
+    headers: HeaderMap,
+    Json(body): Json<RegisterRuleRequest>,
+) -> Response {
+    if let Err(resp) = check_admin(&app, &headers) {
+        return *resp;
+    }
+    let version = body.version.trim();
+    if version.is_empty() || version.len() > 64 {
+        return bad_request("RULE_VERSION_INVALID");
+    }
+    if !version
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    {
+        return bad_request("RULE_VERSION_INVALID");
+    }
+    let source_yaml = body.source_yaml.trim();
+    if source_yaml.is_empty() || source_yaml.len() > 512 * 1024 {
+        return bad_request("RULE_SOURCE_INVALID");
+    }
+    if app.admin.rule(version).await.is_some() {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({"reason": "RULE_VERSION_EXISTS"})),
+        )
+            .into_response();
+    }
+    let parsed = match from_yaml(source_yaml) {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            let audit = app
+                .admin
+                .record_audit(
+                    "ruleset.register_failed",
+                    version,
+                    json!({"stage": "parse", "detail": format!("{err:?}")}),
+                    &actor_from_headers(&headers),
+                )
+                .await;
+            persist_audit(&app, &audit).await;
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"reason": "RULE_YAML_INVALID", "detail": format!("{err:?}")})),
+            )
+                .into_response();
+        }
+    };
+    if parsed.seats.count != crate::host::SEATS {
+        return bad_request("RULESET_SEATS_MISMATCH");
+    }
+
+    // 注册只跑结构/引用/牌堆（L1+L2）；L3 可玩性与 L4 黄金回归留给显式 dry-run，
+    // 避免每次粘贴源码都阻塞一次 200 局随机对局。
+    let report = validation_report(&validate(&parsed, &[Level::L1, Level::L2]));
+    if !report["ok"].as_bool().unwrap_or(false) {
+        let audit = app
+            .admin
+            .record_audit(
+                "ruleset.register_failed",
+                version,
+                json!({"stage": "validate", "validation": report}),
+                &actor_from_headers(&headers),
+            )
+            .await;
+        persist_audit(&app, &audit).await;
+        return (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(json!({"reason": "RULE_VALIDATION_FAILED", "validation": report})),
+        )
+            .into_response();
+    }
+
+    let now = now_unix_ms();
+    let rule = RuleVersion {
+        version: version.to_owned(),
+        ruleset_id: parsed.ruleset_id.clone(),
+        source_yaml: source_yaml.to_owned(),
+        status: "draft".to_owned(),
+        canary_percent: 0,
+        validation: report.clone(),
+        created_at_ms: now,
+        updated_at_ms: now,
+    };
+    if persist_rule(&app, &rule).await.is_err() {
+        return storage_unavailable();
+    }
+    app.admin.put_rule(rule.clone()).await;
+    let audit = app
+        .admin
+        .record_audit(
+            "ruleset.register",
+            version,
+            json!({
+                "rulesetId": rule.ruleset_id,
+                "ranLevels": report["ranLevels"],
+                "sizeBytes": source_yaml.len(),
+            }),
+            &actor_from_headers(&headers),
+        )
+        .await;
+    persist_audit(&app, &audit).await;
+    Json(json!({"ok": true, "rule": rule})).into_response()
+}
+
+async fn start_dry_run(
+    State(app): State<std::sync::Arc<App>>,
+    headers: HeaderMap,
+    Path(version): Path<String>,
+) -> Response {
+    if let Err(resp) = check_admin(&app, &headers) {
+        return *resp;
+    }
+    let Some(rule) = app.admin.rule(&version).await else {
+        return not_found("RULE_VERSION_NOT_FOUND");
+    };
+    let Some(job) = app.admin.start_dry_run(&version).await else {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({"reason": "DRY_RUN_IN_PROGRESS"})),
+        )
+            .into_response();
+    };
+
+    let app_task = app.clone();
+    let job_id = job.job_id.clone();
+    let version_task = version.clone();
+    let actor = actor_from_headers(&headers);
+    let yaml = rule.source_yaml.clone();
+    tokio::spawn(async move {
+        // L1–L4 含 200 局随机对局，必须离开异步工作线程，否则会拖住其他 HTTP 请求。
+        let outcome = tokio::task::spawn_blocking(move || {
+            let parsed = from_yaml(&yaml).map_err(|err| format!("{err:?}"))?;
+            let validation = validate(
+                &parsed,
+                &[Level::L1, Level::L2, Level::L3, Level::L4],
+            );
+            Ok::<Value, String>(validation_report(&validation))
+        })
+        .await;
+        match outcome {
+            Ok(Ok(report)) => complete_dry_run(app_task, job_id, version_task, actor, report).await,
+            Ok(Err(err)) => {
+                app_task
+                    .admin
+                    .finish_dry_run(&job_id, None, Some(err))
+                    .await;
+            }
+            Err(err) => {
+                app_task
+                    .admin
+                    .finish_dry_run(&job_id, None, Some(format!("dry-run 任务异常：{err}")))
+                    .await;
+            }
+        }
+    });
+
+    (
+        StatusCode::ACCEPTED,
+        Json(json!({"ok": true, "job": job})),
+    )
+        .into_response()
+}
+
+async fn complete_dry_run(
+    app: std::sync::Arc<App>,
+    job_id: String,
+    version: String,
+    actor: String,
+    report: Value,
+) {
+    let now = now_unix_ms();
+    let Some(updated) = app
+        .admin
+        .update_rule_validation(&version, report.clone(), now)
+        .await
+    else {
+        app.admin
+            .finish_dry_run(&job_id, None, Some("规则版本已被移除".to_owned()))
+            .await;
+        return;
+    };
+    if persist_rule(&app, &updated).await.is_err() {
+        app.admin
+            .finish_dry_run(&job_id, None, Some("规则校验报告落库失败".to_owned()))
+            .await;
+        return;
+    }
+    let audit = app
+        .admin
+        .record_audit(
+            "ruleset.dry_run",
+            &version,
+            json!({
+                "ok": report["ok"],
+                "canaryEligible": report["canaryEligible"],
+                "ranLevels": report["ranLevels"],
+                "findings": report["findings"].as_array().map(|items| items.len()).unwrap_or(0),
+            }),
+            &actor,
+        )
+        .await;
+    persist_audit(&app, &audit).await;
+    app.admin.finish_dry_run(&job_id, Some(report), None).await;
+}
+
+async fn get_dry_run(
+    State(app): State<std::sync::Arc<App>>,
+    headers: HeaderMap,
+    Path(job_id): Path<String>,
+) -> Response {
+    if let Err(resp) = check_admin(&app, &headers) {
+        return *resp;
+    }
+    match app.admin.dry_run_job(&job_id).await {
+        Some(job) => Json(json!({"ok": true, "job": job})).into_response(),
+        None => not_found("DRY_RUN_NOT_FOUND"),
+    }
+}
+
+async fn canary_ruleset(
+    State(app): State<std::sync::Arc<App>>,
+    headers: HeaderMap,
+    Path(version): Path<String>,
+    Json(body): Json<CanaryRuleRequest>,
+) -> Response {
+    if let Err(resp) = check_admin(&app, &headers) {
+        return *resp;
+    }
+    if !(1..=50).contains(&body.percent) {
+        return bad_request("CANARY_PERCENT_INVALID");
+    }
+    let Some(rule) = app.admin.rule(&version).await else {
+        return not_found("RULE_VERSION_NOT_FOUND");
+    };
+    if !rule.canary_eligible() {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({"reason": "RULE_GATE_NOT_PASSED", "hint": "先跑 L1–L4 dry-run"})),
+        )
+            .into_response();
+    }
+    if rule.status == "full" {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({"reason": "RULE_ALREADY_FULL"})),
+        )
+            .into_response();
+    }
+    if rule.status == "retired" {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({"reason": "RULE_RETIRED"})),
+        )
+            .into_response();
+    }
+
+    let mut deploy = app.admin.deploy().await;
+    if let Some(previous) = deploy.canary_version.clone() {
+        if previous != version {
+            if let Some(demoted) = app
+                .admin
+                .set_rule_status(&previous, "draft", 0, now_unix_ms())
+                .await
+            {
+                if persist_rule(&app, &demoted).await.is_err() {
+                    return storage_unavailable();
+                }
+            }
+        }
+    }
+    let now = now_unix_ms();
+    let Some(updated) = app
+        .admin
+        .set_rule_status(&version, "canary", body.percent, now)
+        .await
+    else {
+        return not_found("RULE_VERSION_NOT_FOUND");
+    };
+    if persist_rule(&app, &updated).await.is_err() {
+        return storage_unavailable();
+    }
+
+    deploy.canary_version = Some(version.clone());
+    deploy.canary_percent = body.percent;
+    deploy.updated_at_ms = now;
+    if persist_deploy(&app, &deploy).await.is_err() {
+        return storage_unavailable();
+    }
+    app.admin.replace_deploy(deploy.clone()).await;
+
+    let audit = app
+        .admin
+        .record_audit(
+            "ruleset.canary",
+            &version,
+            json!({"percent": body.percent, "fullVersion": deploy.full_version}),
+            &actor_from_headers(&headers),
+        )
+        .await;
+    persist_audit(&app, &audit).await;
+    Json(json!({"ok": true, "rule": updated, "deploy": deploy})).into_response()
+}
+
+async fn promote_ruleset(
+    State(app): State<std::sync::Arc<App>>,
+    headers: HeaderMap,
+    Path(version): Path<String>,
+) -> Response {
+    if let Err(resp) = check_admin(&app, &headers) {
+        return *resp;
+    }
+    let Some(rule) = app.admin.rule(&version).await else {
+        return not_found("RULE_VERSION_NOT_FOUND");
+    };
+    if !rule.canary_eligible() {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({"reason": "RULE_GATE_NOT_PASSED", "hint": "先跑 L1–L4 dry-run"})),
+        )
+            .into_response();
+    }
+    let mut deploy = app.admin.deploy().await;
+    if deploy.full_version.as_deref() == Some(version.as_str()) {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({"reason": "RULE_ALREADY_FULL"})),
+        )
+            .into_response();
+    }
+    if rule.status == "retired" {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({"reason": "RULE_RETIRED"})),
+        )
+            .into_response();
+    }
+    let previous_full = deploy.full_version.clone();
+    let previously_active = deploy.canary_version.clone();
+    let now = now_unix_ms();
+
+    if let Some(old) = previous_full.as_deref() {
+        if old != version {
+            if let Some(retired) = app.admin.set_rule_status(old, "retired", 0, now).await {
+                if persist_rule(&app, &retired).await.is_err() {
+                    return storage_unavailable();
+                }
+            }
+        }
+    }
+    if let Some(old) = previously_active.as_deref() {
+        if old != version && previous_full.as_deref() != Some(old) {
+            if let Some(demoted) = app.admin.set_rule_status(old, "draft", 0, now).await {
+                if persist_rule(&app, &demoted).await.is_err() {
+                    return storage_unavailable();
+                }
+            }
+        }
+    }
+    let Some(updated) = app.admin.set_rule_status(&version, "full", 0, now).await else {
+        return not_found("RULE_VERSION_NOT_FOUND");
+    };
+    if persist_rule(&app, &updated).await.is_err() {
+        return storage_unavailable();
+    }
+
+    deploy.full_version = Some(version.clone());
+    deploy.canary_version = None;
+    deploy.canary_percent = 0;
+    deploy.previous_full = previous_full.clone();
+    deploy.updated_at_ms = now;
+    if persist_deploy(&app, &deploy).await.is_err() {
+        return storage_unavailable();
+    }
+    app.admin.replace_deploy(deploy.clone()).await;
+
+    let audit = app
+        .admin
+        .record_audit(
+            "ruleset.promote",
+            &version,
+            json!({"from": previous_full, "previousFull": deploy.previous_full}),
+            &actor_from_headers(&headers),
+        )
+        .await;
+    persist_audit(&app, &audit).await;
+    Json(json!({"ok": true, "rule": updated, "deploy": deploy})).into_response()
+}
+
+async fn rollback_ruleset(
+    State(app): State<std::sync::Arc<App>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(resp) = check_admin(&app, &headers) {
+        return *resp;
+    }
+    let mut deploy = app.admin.deploy().await;
+    let Some(current) = deploy.full_version.clone() else {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({"reason": "NOTHING_TO_ROLLBACK"})),
+        )
+            .into_response();
+    };
+    let target = deploy.previous_full.clone();
+    let now = now_unix_ms();
+
+    if let Some(retired) = app
+        .admin
+        .set_rule_status(&current, "retired", 0, now)
+        .await
+    {
+        if persist_rule(&app, &retired).await.is_err() {
+            return storage_unavailable();
+        }
+    }
+    if let Some(target_version) = target.as_deref() {
+        if let Some(restored) = app
+            .admin
+            .set_rule_status(target_version, "full", 0, now)
+            .await
+        {
+            if persist_rule(&app, &restored).await.is_err() {
+                return storage_unavailable();
+            }
+        }
+    }
+
+    deploy.full_version = target.clone();
+    deploy.canary_version = None;
+    deploy.canary_percent = 0;
+    deploy.previous_full = None;
+    deploy.updated_at_ms = now;
+    if persist_deploy(&app, &deploy).await.is_err() {
+        return storage_unavailable();
+    }
+    app.admin.replace_deploy(deploy.clone()).await;
+
+    let audit = app
+        .admin
+        .record_audit(
+            "ruleset.rollback",
+            target.as_deref().unwrap_or(gf_table_runtime::DEFAULT_RULESET_VERSION),
+            json!({"from": current, "to": target}),
+            &actor_from_headers(&headers),
+        )
+        .await;
+    persist_audit(&app, &audit).await;
+    Json(json!({
+        "ok": true,
+        "deploy": deploy,
+        "activeFullVersion": target.unwrap_or_else(|| gf_table_runtime::DEFAULT_RULESET_VERSION.to_owned()),
+    }))
+    .into_response()
+}
+
+fn validation_report(validation: &Validation) -> Value {
+    let ran_levels: Vec<&str> = [Level::L1, Level::L2, Level::L3, Level::L4]
+        .into_iter()
+        .filter(|level| validation.ran_levels.contains(level))
+        .map(|level| match level {
+            Level::L1 => "L1",
+            Level::L2 => "L2",
+            Level::L3 => "L3",
+            Level::L4 => "L4",
+        })
+        .collect();
+    let findings: Vec<Value> = validation
+        .findings
+        .iter()
+        .map(|finding| {
+            json!({
+                "level": match finding.level {
+                    Level::L1 => "L1",
+                    Level::L2 => "L2",
+                    Level::L3 => "L3",
+                    Level::L4 => "L4",
+                },
+                "code": format!("{:?}", finding.code),
+                "severity": format!("{:?}", finding.severity),
+                "location": finding.location,
+                "message": finding.message,
+            })
+        })
+        .collect();
+    let ok = findings.is_empty();
+    let canary_eligible = ok && ran_levels.len() == 4;
+    json!({
+        "ok": ok,
+        "canaryEligible": canary_eligible,
+        "ranLevels": ran_levels,
+        "findings": findings,
+        "ranAtMs": now_unix_ms(),
+    })
+}
+
+fn rule_row(rule: &RuleVersion) -> RuleVersionRow {
+    RuleVersionRow {
+        version: rule.version.clone(),
+        ruleset_id: rule.ruleset_id.clone(),
+        source_yaml: rule.source_yaml.clone(),
+        status: rule.status.clone(),
+        canary_percent: i32::from(rule.canary_percent),
+        validation_json: rule.validation.to_string(),
+        created_at_ms: rule.created_at_ms,
+        updated_at_ms: rule.updated_at_ms,
+    }
+}
+
+async fn persist_rule(app: &App, rule: &RuleVersion) -> Result<(), ()> {
+    let Some(store) = app.store().filter(|store| store.pg_enabled()) else {
+        return Ok(());
+    };
+    store.upsert_rule_version(&rule_row(rule)).await.map_err(|err| {
+        eprintln!("[admin] 规则注册表落库失败：{err}");
+    })
+}
+
+async fn persist_deploy(app: &App, deploy: &RuleDeploy) -> Result<(), ()> {
+    let Some(store) = app.store().filter(|store| store.pg_enabled()) else {
+        return Ok(());
+    };
+    store.save_rule_deploy(&deploy.row()).await.map_err(|err| {
+        eprintln!("[admin] 规则发布态落库失败：{err}");
+    })
 }
 
 async fn audits(State(app): State<std::sync::Arc<App>>, headers: HeaderMap) -> Response {

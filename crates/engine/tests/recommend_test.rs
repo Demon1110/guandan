@@ -229,7 +229,8 @@ fn custom_weights_override_single_score() {
 
 const CLASSIC_YAML: &str = include_str!("fixtures/guandan-classic/ruleset.yaml");
 
-/// 用 classic 夹具加一段 `ai.recommend` 构造引擎；`mode = None` 即省略 `mode`（默认 weighted）。
+/// 用 classic 夹具加一段 `ai.recommend` 构造引擎；`mode = None` 即省略 `mode`
+/// （现默认 preserve-bomb=保炸优先；要固定旧加权口径请显式传 `Some("weighted")`）。
 fn engine_with_mode(mode: Option<&str>) -> M0Engine {
     let src = match mode {
         None => format!("{CLASSIC_YAML}\nai:\n  recommend: {{ enabled: true }}"),
@@ -432,7 +433,9 @@ fn golden_clean_hand_both_modes() {
 #[test]
 fn straight_flush_upgrades_from_suit_layer() {
     use gf_engine::patterns::card_id;
-    let engine = classic_engine().expect("classic 构造失败");
+    // 本用例钉的是「同花顺后处理回原手牌做花色层检测」，不是默认择优口径。
+    // 默认 preserve-bomb 会为保 5 炸而放弃同花顺，故显式用 weighted 固定拆分路径。
+    let engine = engine_with_mode(Some("weighted"));
     let r = &engine.ruleset;
 
     let mut hand: Vec<u16> = Vec::new();
