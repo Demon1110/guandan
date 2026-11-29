@@ -65,7 +65,10 @@ impl BotPolicy for L0Bot {
             }
             return self.decide_with_legal(view_bytes, seat, legal);
         }
-        if let Some(action) = crate::plan::follow_single_from_plan(plan) {
+        // follow_single 与 legal 在"王压王"等边界上口径可能不一致，先在 legal 里核对。
+        if let Some(action) = crate::plan::follow_single_from_plan(plan)
+            .filter(|a| legal.contains(a))
+        {
             return action;
         }
         // 跟牌：合法集里只留「不拆组」的候选，挑不出就过牌——宁可过，不拆对子。

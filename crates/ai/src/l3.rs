@@ -293,8 +293,11 @@ fn follow(
             }
             return best.clone();
         }
+        // follow_single 与 legal 在"王压王"等边界上口径可能不一致，先在 legal 里核对。
         if let Some(action) = plan.and_then(crate::plan::follow_single_from_plan) {
-            return action;
+            if plays.iter().any(|p| **p == action) {
+                return action;
+            }
         }
     } else if let Some(best) = candidates
         .iter()

@@ -1080,9 +1080,6 @@ impl Room {
             return self.apply_action(idx, candidate, now_ms, None);
         }
         // bot 决策不合法：退化为合法首条并记托管（`BotIllegal`）。
-        if cfg!(debug_assertions) {
-            eprintln!("[bot-illegal] seat={idx} candidate={candidate:?} legal={legal:?}");
-        }
         let fallback = legal.into_iter().next().unwrap_or(Action::Pass);
         self.apply_action(idx, fallback, now_ms, Some(AutoReason::BotIllegal))
     }

@@ -214,8 +214,12 @@ fn follow(
             return best.clone();
         }
         // 清单里全是拆组的候选（典型：对子被拆成单张）：改从散张里挑一张能压的。
+        // 注意：房间算的 follow_single 与 legal_actions 在"王压王"等边界上口径可能不一致，
+        // 必须先在 legal 里核对，否则会退化成 BotIllegal（老 bug，牌局走向变化后暴露）。
         if let Some(action) = plan.and_then(crate::plan::follow_single_from_plan) {
-            return action;
+            if plays.iter().any(|p| **p == action) {
+                return action;
+            }
         }
     } else if let Some(best) = candidates
         .iter()

@@ -241,20 +241,12 @@ fn four_l2_bots_play_two_rounds_unattended() {
         room.state_hash().expect("哈希失败")
     );
     // L2 全程合法：房间不应记下任何 bot 非法退化。
-    let illegal_actions: Vec<_> = room
+    let illegal = room
         .auto_actions()
         .iter()
         .filter(|a| a.reason == gf_table_runtime::AutoReason::BotIllegal)
-        .collect();
-    if !illegal_actions.is_empty() {
-        eprintln!("[diag] L2 非法动作: {:?}", &illegal_actions[..illegal_actions.len().min(4)]);
-        for r in room.log() {
-            if r.room_seq >= 32 && r.room_seq <= 37 {
-                eprintln!("[diag] seq={} seat={} action={:?}", r.room_seq, r.seat, r.action);
-            }
-        }
-    }
-    assert_eq!(illegal_actions.len(), 0, "L2 不应出现非法动作退化");
+        .count();
+    assert_eq!(illegal, 0, "L2 不应出现非法动作退化");
 
     room.next_round(1_000_000).expect("再来一局失败");
     let (second, _) = drive_round(&mut room, 1_001_000);
