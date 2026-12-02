@@ -575,8 +575,8 @@ impl M0Engine {
     }
 
     /// 还贡默认牌（bot / 托管 / 15 秒超时自动还贡共用，§5.13 2026-12-02 裁定）：
-    /// 1) 优先取牌力最小、且点数严格小于 10 的牌；
-    /// 2) 手牌没有小于 10 的牌时，取点数最小的「不参与炸弹」牌：同点数在手里不足 4 张
+    /// 1) 优先取牌力最小、且点数不大于 10 的牌；
+    /// 2) 手牌没有不大于 10 的牌时，取点数最小的「不参与炸弹」牌：同点数在手里不足 4 张
     ///    （王最多 2 张，恒不算炸弹）；整手都是四张同点（理论极端）时才退回最小牌。
     pub fn tribute_return_default(&self, state: &State) -> Option<u16> {
         let seat = state.turn_seat;
@@ -588,12 +588,12 @@ impl M0Engine {
             .iter()
             .position(|k| k.as_str() == "10")
             .unwrap_or(8);
-        let below_ten: Vec<u16> = hand
+        let not_above_ten: Vec<u16> = hand
             .iter()
             .copied()
-            .filter(|c| self.card_rank_index(*c).is_some_and(|ri| ri < ten_index))
+            .filter(|c| self.card_rank_index(*c).is_some_and(|ri| ri <= ten_index))
             .collect();
-        if let Some(card) = below_ten
+        if let Some(card) = not_above_ten
             .iter()
             .min_by_key(|&&c| (self.card_weight(c), u32::from(c)))
         {
@@ -1930,8 +1930,8 @@ mod tests {
     }
 
     #[test]
-    fn tribute_return_default_skips_bomb_rank_when_no_under_ten() {
-        // 受贡方手牌 J×4 + Q：没有 <10 的牌；J 是四张炸弹，兜底只能挑 Q。
+    fn tribute_return_default_skips_bomb_rank_when_none_at_or_below_ten() {
+        // 受贡方手牌 J×4 + Q：没有不大于 10 的牌；J 是四张炸弹，兜底只能挑 Q。
         let engine = classic_engine();
         let prev = settled_prev(&engine, vec![0, 1, 2, 3]);
         let mut state = engine.build_round_state(&prev, M0_SEED).expect("续发骨架");
@@ -1950,6 +1950,28 @@ mod tests {
             engine.tribute_return_default(&state),
             Some(queen),
             "四张 J 构成炸弹，自动还贡应避开"
+        );
+    }
+
+    #[test]
+    fn tribute_return_default_includes_ten() {
+        // 受贡方手牌 10 + K：10 属于「不大于 10」，应优先还 10，而不是走炸弹兜底。
+        let engine = classic_engine();
+        let prev = settled_prev(&engine, vec![0, 1, 2, 3]);
+        let mut state = engine.build_round_state(&prev, M0_SEED).expect("续发骨架");
+        set_hand(&engine, &mut state, 3, vec![tcard(&engine, 11)]);
+        set_hand(
+            &engine,
+            &mut state,
+            0,
+            vec![tcard(&engine, 8), tcard(&engine, 11)],
+        );
+        engine.resolve_tribute(&mut state, &prev).expect("进贡");
+
+        assert_eq!(
+            engine.tribute_return_default(&state),
+            Some(tcard(&engine, 8)),
+            "10 在可还范围内"
         );
     }
 

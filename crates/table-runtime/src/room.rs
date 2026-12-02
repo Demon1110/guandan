@@ -1088,7 +1088,7 @@ impl Room {
         now_ms: u64,
         reason: AutoReason,
     ) -> Result<StepOutcome, RoomError> {
-        // 还贡超时托管：按 15 秒兜底口径选牌（<10 最小单张，否则最小非炸弹牌），
+        // 还贡超时托管：按 15 秒兜底口径选牌（≤10 最小单张，否则最小非炸弹牌），
         // 不能退化成「合法集首条」——那是引擎按牌力排的最大牌。
         let tribute_default = if self
             .state

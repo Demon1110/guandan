@@ -950,7 +950,7 @@
 | M3-07 | 错误码补录（§5.7 增补） | `COMPLIANCE_ADAPTER_MISSING`（501）、`RULE_SOURCE_INVALID`（400）、`RULE_YAML_SYNTAX`（400）、`RULE_YAML_INVALID`（422）、`RULE_VALIDATION_FAILED`（422）、`RULE_VERSION_EXISTS`（409）、`RULE_GATE_NOT_PASSED`（409）、`DRY_RUN_IN_PROGRESS`（409）、`NOTHING_TO_ROLLBACK`（409）；另含上批 `INVITE_CODE_USED`、`ADMIN_LOGIN_FAILED`、`ADMIN_TOTP_INVALID`、`ADMIN_ACCOUNT_DISABLED`、`ACCOUNT_*`、`LAST_ADMIN_PROTECTED`、`REPLAY_*` | settled（用户 2026-12-02 授权补录） |
 | M3-08 | 发布演练与压测口径 | 演练：5 个 invalid 夹具注入注册入口必须 4xx 拒绝，注册表零残留、发布态不变、每次拒绝一条 `ruleset.register_failed`，随后合法夹具可正常注册；压测：S6 动作回执 P99 < 100ms（100/300/500/1000 桶），60s / 20 房 / 2 rps 为基线，strict 模式超预算即失败 | settled（用户 2026-12-02 裁定） |
 | M3-09 | 观战页 | `apps/web/replay.html` 离线只读回放 zip，不订阅在线房间、不走 wasm；支持 stored / deflate-raw，`?match=&token=` 可从 `/api/replays/{matchId}` 拉包；CLI 逐步哈希重演仍以 `tools/replay-viewer` 为权威 | settled（用户 2026-12-02 授权补录） |
-| M3-10 | 还贡动作协议化与 15 秒兜底 | 受贡方本人选一张牌后提交 `ActionKind.TRIBUTE_RETURN=2` + `TributeReturnPayload{card}` (`SubmitAction` oneof `tribute_return`，编号 8)；可还范围仍为不大于 10 的牌。还贡窗口固定 15 秒，超时由服务端自动还贡：先取点数严格小于 10 的最小单张；没有小于 10 的牌时，取点数最小的「不参与炸弹」牌（同点数在手里不足 4 张，王恒不算），整手均为四张同点才退回最小牌。§5.9 行 730 原「tribute/return 不由玩家提交」对本条不再适用 | settled（用户 2026-12-02 确认） |
+| M3-10 | 还贡动作协议化与 15 秒兜底 | 受贡方本人选一张牌后提交 `ActionKind.TRIBUTE_RETURN=2` + `TributeReturnPayload{card}` (`SubmitAction` oneof `tribute_return`，编号 8)；可还范围仍为不大于 10 的牌。还贡窗口固定 15 秒，超时由服务端自动还贡：先取点数不大于 10 的最小单张；没有不大于 10 的牌时，取点数最小的「不参与炸弹」牌（同点数在手里不足 4 张，王恒不算），整手均为四张同点才退回最小牌。§5.9 行 730 原「tribute/return 不由玩家提交」对本条不再适用 | settled（用户 2026-12-02 确认） |
 
 **未动**：`design_draft.md` 正文与既有 §12.2 各次变更、§5.7 既有错误码取值、§7.7 既有 manifest 字段、`stateHash` 段集与锚点、ABI 布局、RuleSet schema 既有键（M3-10 对 §5.9 行 730「还贡不由玩家提交」的口径变更以本条为准，正文仍待 EGM 正式合入）。
 

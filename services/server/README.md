@@ -84,7 +84,7 @@ cargo clippy -p gf-server --all-targets -- -D warnings
 3. 人类 `SubmitAction`：幂等查 `requestId` → 校验 `seatSeq` → `Room::submit`
    → 广播 `RoomDelta`（同一 `roomSeq` 可带多条事件）→ 回 `ActionAck`。
    - 第 2 局起的还贡：受贡方选一张牌后提交 `ACTION_KIND_TRIBUTE_RETURN(2)` +
-     `TributeReturnPayload{card}`；还贡窗口固定 15 秒，超时由服务端按「<10 最小单张，
+     `TributeReturnPayload{card}`；还贡窗口固定 15 秒，超时由服务端按「≤10 最小单张，
      否则最小非炸弹牌」自动还贡（decision_record M3-10）。
 4. 终局 → `RoomDelta`（含最后一手 + `RoundSettledEvent`）+ `SettleResult` + `PhaseChange(settle)`
    + `RematchState`；人类全员 `RematchReady` 立即开下一局，未齐时 `next_deal_ms` 超时兜底。
