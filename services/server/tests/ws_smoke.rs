@@ -118,6 +118,7 @@ async fn four_clients_join_over_websocket() {
             seat: None,
             seat_token: String::new(),
             client_version: "0.1.0".to_owned(),
+            client_platform: "web".to_owned(),
         };
         socket
             .send(Message::Binary(
@@ -227,6 +228,7 @@ async fn client_too_old_is_refused() {
         seat: None,
         seat_token: String::new(),
         client_version: "0.1.0".to_owned(),
+        client_platform: "web".to_owned(),
     };
     socket
         .send(Message::Binary(
@@ -285,6 +287,7 @@ async fn kick_closes_authenticated_websocket() {
         seat: None,
         seat_token: String::new(),
         client_version: "0.1.0".to_owned(),
+        client_platform: "web".to_owned(),
     };
     socket
         .send(Message::Binary(

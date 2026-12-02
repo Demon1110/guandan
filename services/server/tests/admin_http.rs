@@ -947,3 +947,86 @@ async fn admin_account_roles_are_enforced_and_last_admin_is_protected() {
         assert!(actions.contains(&action), "缺少审计 {action}: {actions:?}");
     }
 }
+
+const MINIMAL_RULESET: &str = r##"
+rulesetId: m0-minimal
+interpreter: ">=1.2,<2"
+seats: { count: 4, teams: [[0,2],[1,3]] }
+deck: { copies: 2, ranks: ["2","3","4","5","6","7","8","9","10","J","Q","K","A"], suits: [S,H,D,C], jokers: 2, exclude: [] }
+zones:
+  - { id: hand, scope: private, capacity: 27 }
+  - { id: discard, scope: shared, capacity: -1 }
+naturalOrder: ["2","3","4","5","6","7","8","9","10","J","Q","K","A",little-joker,big-joker]
+levelInsert: above-A
+patterns:
+  - { id: single, primitiveId: pattern.same-rank, params: { count: 1 } }
+compare:
+  ladder: [single]
+  bombOrder: count-then-rank
+  flushRank: above-bomb-5
+tribute: { enabled: false }
+actions:
+  - { kind: play, primitive: action.require-legal, legalFrom: patterns, params: { force: true, consume: hand } }
+  - { kind: pass, primitive: action.pass, legalFrom: play, params: {} }
+lifecycle: [deal, tribute, play, settle]
+flow:
+  deal:   { zone: hand, perSeat: 27, reveal: false }
+  turn:   { direction: clockwise, skipFinished: true, partnerLead: true, afterAllPass: last-player }
+  score:  { dimension: team }
+  rng:    { stream: 0 }
+  assert: { minPlayers: 4, cardCount: 108 }
+settle: { algorithm: score-only }
+view: { schemaVersion: 1, fields: [hand, lastPlay] }
+"##;
+
+#[tokio::test]
+async fn ruleset_source_parses_into_blocks_with_validation() {
+    let app = make_app(ADMIN_TOKEN);
+
+    // 未带令牌：后台接口一律 401。
+    let (status, _) = call(
+        &app,
+        "POST",
+        "/api/admin/rulesets/parse",
+        None,
+        Some(json!({ "sourceYaml": MINIMAL_RULESET })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    let (status, body) = call(
+        &app,
+        "POST",
+        "/api/admin/rulesets/parse",
+        Some(ADMIN_TOKEN),
+        Some(json!({ "sourceYaml": MINIMAL_RULESET })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["rulesetId"], "m0-minimal");
+    assert_eq!(body["blocks"]["seats"]["count"], 4);
+    assert_eq!(body["validation"]["ok"], true, "夹具必须过 L1/L2");
+
+    // YAML 语法错与结构错分开报，前端好给不同提示。
+    let (status, body) = call(
+        &app,
+        "POST",
+        "/api/admin/rulesets/parse",
+        Some(ADMIN_TOKEN),
+        Some(json!({ "sourceYaml": "seats: [unclosed" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["reason"], "RULE_YAML_SYNTAX");
+
+    let (status, body) = call(
+        &app,
+        "POST",
+        "/api/admin/rulesets/parse",
+        Some(ADMIN_TOKEN),
+        Some(json!({ "sourceYaml": "rulesetId: broken\ninterpreter: x\n" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(body["reason"], "RULE_YAML_INVALID");
+}
