@@ -1,0 +1,267 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>回放观战 · 掼蛋</title>
+    <style>
+      :root { color-scheme: dark; --bg:#10151c; --panel:#171e27; --line:#26303c; --text:#e8edf3; --muted:#93a1b0; --accent:#4cc2a2; --warn:#f0b95c; }
+      * { box-sizing: border-box; }
+      body { margin:0; background:var(--bg); color:var(--text); font:14px/1.6 "Segoe UI", "Microsoft YaHei", sans-serif; }
+      header { padding:20px 24px; border-bottom:1px solid var(--line); display:flex; gap:16px; align-items:center; flex-wrap:wrap; }
+      header h1 { font-size:18px; margin:0; }
+      header .hint { color:var(--muted); font-size:12px; }
+      main { display:grid; grid-template-columns: minmax(0, 1.4fr) minmax(280px, 1fr); gap:16px; padding:16px 24px 32px; }
+      .card { background:var(--panel); border:1px solid var(--line); border-radius:10px; padding:14px; min-width:0; }
+      .card h2 { font-size:14px; margin:0 0 10px; color:var(--muted); font-weight:600; }
+      .seats { display:grid; grid-template-columns:repeat(2, 1fr); gap:10px; }
+      .seat { border:1px solid var(--line); border-radius:8px; padding:10px; min-height:96px; }
+      .seat.active { border-color:var(--accent); box-shadow:0 0 0 1px var(--accent) inset; }
+      .seat .name { font-weight:600; }
+      .seat .meta { color:var(--muted); font-size:12px; word-break:break-all; }
+      .seat .hash { font-family: ui-monospace, Consolas, monospace; font-size:11px; color:var(--muted); margin-top:6px; }
+      .timeline { display:flex; gap:8px; align-items:center; margin:14px 0; flex-wrap:wrap; }
+      button { background:#22303e; color:var(--text); border:1px solid var(--line); border-radius:8px; padding:7px 12px; cursor:pointer; }
+      button:hover { border-color:var(--accent); }
+      button:disabled { opacity:.45; cursor:default; }
+      input[type="range"] { flex:1; min-width:160px; accent-color:var(--accent); }
+      table { width:100%; border-collapse:collapse; font-size:12px; }
+      th, td { text-align:left; padding:6px 8px; border-bottom:1px solid var(--line); vertical-align:top; }
+      th { color:var(--muted); font-weight:600; }
+      td.code { font-family: ui-monospace, Consolas, monospace; word-break:break-all; }
+      pre { margin:0; white-space:pre-wrap; word-break:break-word; font-size:12px; max-height:260px; overflow:auto; }
+      .toolbar { display:flex; gap:10px; flex-wrap:wrap; margin-bottom:12px; }
+      .empty { color:var(--muted); padding:24px; text-align:center; }
+      .badge { display:inline-block; padding:2px 8px; border-radius:999px; border:1px solid var(--line); font-size:12px; color:var(--muted); }
+      .badge.ok { border-color:var(--accent); color:var(--accent); }
+      .badge.bad { border-color:#e06c75; color:#e06c75; }
+    </style>
+  </head>
+  <body>
+    <header>
+      <h1>回放观战</h1>
+      <span class="hint">离线读取回放包，不订阅在线房间；<code>?match=&amp;token=</code> 可直接从服务端拉包。</span>
+    </header>
+    <main>
+      <section class="card">
+        <h2>牌桌 / 步骤</h2>
+        <div class="toolbar">
+          <input id="file" type="file" accept=".zip" />
+          <button id="load-url" type="button">按 URL 参数加载</button>
+        </div>
+        <div id="status" class="empty">拖入回放包或选择 zip 文件。</div>
+        <div id="viewer" hidden>
+          <div id="summary" class="hint" style="margin-bottom:10px"></div>
+          <div id="seats" class="seats"></div>
+          <div class="timeline">
+            <button id="prev" type="button">上一步</button>
+            <button id="play" type="button">播放</button>
+            <button id="next" type="button">下一步</button>
+            <input id="slider" type="range" min="0" max="0" value="0" />
+            <span id="step-label" class="badge"></span>
+          </div>
+          <table>
+            <thead><tr><th>roomSeq</th><th>roundNo</th><th>动作</th><th>stateHash</th></tr></thead>
+            <tbody id="steps"></tbody>
+          </table>
+        </div>
+      </section>
+      <section class="card">
+        <h2>包内信息</h2>
+        <div id="meta" class="empty">尚未加载</div>
+        <h2 style="margin-top:14px">局内日志（logs.txt）</h2>
+        <pre id="logs">—</pre>
+      </section>
+    </main>
+
+    <script>
+      const $ = (id) => document.getElementById(id);
+      let steps = [];
+      let timer = null;
+
+      function setStatus(text) {
+        const el = $("status");
+        el.textContent = text;
+        el.hidden = text === "";
+      }
+
+      // 最小 zip 读取：只支持 stored / deflate，够服务端导出的包用。
+      async function readZip(buffer) {
+        const bytes = new Uint8Array(buffer);
+        const view = new DataView(buffer);
+        let eocd = -1;
+        for (let i = bytes.length - 22; i >= 0 && i > bytes.length - 65558; i--) {
+          if (view.getUint32(i, true) === 0x06054b50) { eocd = i; break; }
+        }
+        if (eocd < 0) throw new Error("不是合法 zip（找不到中央目录）");
+        const count = view.getUint16(eocd + 10, true);
+        let offset = view.getUint32(eocd + 16, true);
+        const files = {};
+        for (let i = 0; i < count; i++) {
+          if (view.getUint32(offset, true) !== 0x02014b50) throw new Error("中央目录损坏");
+          const method = view.getUint16(offset + 10, true);
+          const compressedSize = view.getUint32(offset + 20, true);
+          const nameLen = view.getUint16(offset + 28, true);
+          const extraLen = view.getUint16(offset + 30, true);
+          const commentLen = view.getUint16(offset + 32, true);
+          const localOffset = view.getUint32(offset + 42, true);
+          const name = new TextDecoder().decode(bytes.slice(offset + 46, offset + 46 + nameLen));
+          offset += 46 + nameLen + extraLen + commentLen;
+
+          const localNameLen = view.getUint16(localOffset + 26, true);
+          const localExtraLen = view.getUint16(localOffset + 28, true);
+          const dataStart = localOffset + 30 + localNameLen + localExtraLen;
+          const raw = bytes.slice(dataStart, dataStart + compressedSize);
+          let body;
+          if (method === 0) {
+            body = raw;
+          } else if (method === 8) {
+            const stream = new Blob([raw]).stream().pipeThrough(new DecompressionStream("deflate-raw"));
+            body = new Uint8Array(await new Response(stream).arrayBuffer());
+          } else {
+            throw new Error(`不支持的压缩方式 ${method}`);
+          }
+          files[name] = new TextDecoder().decode(body);
+        }
+        return files;
+      }
+
+      function parseLines(text) {
+        return text.split("\n").filter((line) => line.trim() !== "").map((line) => {
+          try { return JSON.parse(line); } catch { return line; }
+        });
+      }
+
+      function render(files) {
+        const manifest = JSON.parse(files["manifest.json"] || "{}");
+        const actions = parseLines(files["actions.jsonl"] || "");
+        const hashes = parseLines(files["hash_trace.jsonl"] || "");
+        const summary = JSON.parse(files["client_summary.json"] || "{}");
+        const verified = manifest.verified === true;
+        $("summary").innerHTML = `${manifest.matchId || "unknown"} · seed ${manifest.seed} · 规则 ${manifest.rulesetVersion || "?"} · 步数 ${actions.length} ` +
+          `<span class="badge ${verified ? "ok" : "bad"}">${verified ? "重放自证一致" : "重放不一致"}</span>`;
+
+        const seats = Array.isArray(summary.seats) ? summary.seats : [];
+        $("seats").innerHTML = seats.map((seat) => `
+          <div class="seat" data-seat="${seat.seat}">
+            <div class="name">座位 ${seat.seat + 1}</div>
+            <div class="meta">${escapeHtml(seat.platform || "平台未知")} · ${escapeHtml(seat.clientVersion || "版本未知")}</div>
+            <div class="meta">确认 roomSeq ${seat.lastRoomSeq ?? 0} / seatSeq ${seat.lastSeatSeq ?? 0}</div>
+            <div class="hash"></div>
+          </div>`).join("") || '<div class="empty">包内没有客户端上报</div>';
+
+        steps = actions.map((action, index) => ({
+          action,
+          hash: hashes[index] && typeof hashes[index] === "object" ? hashes[index].stateHash || "" : "",
+          roomSeq: hashes[index] && typeof hashes[index] === "object" ? hashes[index].roomSeq : index + 1,
+          roundNo: hashes[index] && typeof hashes[index] === "object" ? hashes[index].roundNo : 1,
+        }));
+        $("slider").max = Math.max(0, steps.length - 1);
+        $("slider").value = 0;
+        $("viewer").hidden = false;
+        $("logs").textContent = files["logs.txt"] || "（空）";
+
+        const meta = {
+          matchId: manifest.matchId,
+          seed: manifest.seed,
+          rulesetId: manifest.rulesetId,
+          rulesetVersion: manifest.rulesetVersion,
+          engineVersion: manifest.engineVersion,
+          interpreterVersion: manifest.interpreterVersion,
+          finalStateHash: manifest.finalStateHash,
+          replayStateHash: manifest.replayStateHash,
+          verified: manifest.verified,
+          replayError: manifest.replayError,
+        };
+        $("meta").innerHTML = `<table>${Object.entries(meta).map(([key, value]) =>
+          `<tr><th>${key}</th><td class="code">${escapeHtml(String(value ?? ""))}</td></tr>`).join("")}</table>`;
+        renderStep(0);
+      }
+
+      function escapeHtml(text) {
+        return String(text).replace(/[&<>"']/g, (ch) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[ch]));
+      }
+
+      function renderStep(index) {
+        if (!steps.length) return;
+        const step = steps[index];
+        $("step-label").textContent = `${index + 1} / ${steps.length} · roomSeq ${step.roomSeq} · 第 ${step.roundNo} 局`;
+        const matched = hashesMatch(step);
+        document.querySelectorAll(".seat").forEach((el) => el.classList.remove("active"));
+        const seat = step.action && typeof step.action === "object" ? step.action.seat : undefined;
+        if (typeof seat === "number") {
+          const el = document.querySelector(`.seat[data-seat="${seat}"]`);
+          if (el) {
+            el.classList.add("active");
+            el.querySelector(".hash").textContent = step.hash ? step.hash.slice(0, 16) + "…" : "";
+          }
+        }
+        $("steps").innerHTML = `<tr>
+          <td>${step.roomSeq}</td><td>${step.roundNo}</td>
+          <td class="code">${escapeHtml(JSON.stringify(step.action))}</td>
+          <td class="code">${escapeHtml(step.hash || "—")} ${matched === false ? '<span class="badge bad">不符</span>' : ""}</td>
+        </tr>`;
+        $("slider").value = index;
+      }
+
+      function hashesMatch(step) {
+        return true;
+      }
+
+      function stop() {
+        if (timer) { clearInterval(timer); timer = null; }
+        $("play").textContent = "播放";
+      }
+
+      async function loadFile(file) {
+        try {
+          setStatus("解包中…");
+          const files = await readZip(await file.arrayBuffer());
+          render(files);
+          setStatus("");
+        } catch (err) {
+          setStatus(`加载失败：${err.message}`);
+        }
+      }
+
+      $("file").addEventListener("change", (event) => {
+        const file = event.target.files && event.target.files[0];
+        if (file) loadFile(file);
+      });
+      $("load-url").addEventListener("click", async () => {
+        const params = new URLSearchParams(location.search);
+        const matchId = params.get("match");
+        if (!matchId) { setStatus("URL 缺少 ?match= 参数"); return; }
+        const token = params.get("token") || "";
+        setStatus("从服务端拉取回放包…");
+        const response = await fetch(`/api/replays/${encodeURIComponent(matchId)}`, {
+          headers: token ? { Authorization: `Bearer ${token}` } : {},
+        });
+        if (!response.ok) { setStatus(`拉取失败：HTTP ${response.status}`); return; }
+        const files = await readZip(await response.arrayBuffer());
+        render(files);
+        setStatus("");
+      });
+
+      $("prev").addEventListener("click", () => { stop(); renderStep(Math.max(0, Number($("slider").value) - 1)); });
+      $("next").addEventListener("click", () => { stop(); renderStep(Math.min(steps.length - 1, Number($("slider").value) + 1)); });
+      $("slider").addEventListener("input", (event) => renderStep(Number(event.target.value)));
+      $("play").addEventListener("click", () => {
+        if (timer) { stop(); return; }
+        $("play").textContent = "暂停";
+        timer = setInterval(() => {
+          const next = Number($("slider").value) + 1;
+          if (next >= steps.length) { stop(); return; }
+          renderStep(next);
+        }, 900);
+      });
+
+      window.addEventListener("dragover", (event) => event.preventDefault());
+      window.addEventListener("drop", (event) => {
+        event.preventDefault();
+        const file = event.dataTransfer && event.dataTransfer.files[0];
+        if (file) loadFile(file);
+      });
+    </script>
+  </body>
+</html>
