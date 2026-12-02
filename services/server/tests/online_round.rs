@@ -46,9 +46,18 @@ fn play_msg(seat: u8, seq: u64, request_id: &str, action: &Action) -> pb::Submit
             kind: pb::ActionKind::Pass as i32,
             payload: Some(pb::submit_action::Payload::Pass(pb::PassPayload {})),
         },
-        Action::TributeReturn { .. } => {
-            unreachable!("v1 协议没有还贡动作；本测试只跑首局")
-        }
+        Action::TributeReturn { card } => pb::SubmitAction {
+            match_id: MATCH.to_owned(),
+            seat: u32::from(seat),
+            request_id: request_id.to_owned(),
+            seat_seq: seq,
+            kind: pb::ActionKind::TributeReturn as i32,
+            payload: Some(pb::submit_action::Payload::TributeReturn(
+                pb::TributeReturnPayload {
+                    card: u32::from(*card),
+                },
+            )),
+        },
     }
 }
 

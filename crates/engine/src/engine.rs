@@ -574,10 +574,51 @@ impl M0Engine {
         }
     }
 
-    /// 还贡默认牌：按规则集 `return` 口径选（默认不大于 10 的最小牌），bot / 托管用。
+    /// 还贡默认牌（bot / 托管 / 15 秒超时自动还贡共用，§5.13 2026-12-02 裁定）：
+    /// 1) 优先取牌力最小、且点数严格小于 10 的牌；
+    /// 2) 手牌没有小于 10 的牌时，取点数最小的「不参与炸弹」牌：同点数在手里不足 4 张
+    ///    （王最多 2 张，恒不算炸弹）；整手都是四张同点（理论极端）时才退回最小牌。
     pub fn tribute_return_default(&self, state: &State) -> Option<u16> {
-        let cfg = self.ruleset.tribute.as_ref()?;
-        self.select_return_card(state, state.turn_seat, cfg)
+        let seat = state.turn_seat;
+        let hand = self.hand_cards(state, seat)?;
+        let ten_index = self
+            .ruleset
+            .deck
+            .ranks
+            .iter()
+            .position(|k| k.as_str() == "10")
+            .unwrap_or(8);
+        let below_ten: Vec<u16> = hand
+            .iter()
+            .copied()
+            .filter(|c| self.card_rank_index(*c).is_some_and(|ri| ri < ten_index))
+            .collect();
+        if let Some(card) = below_ten
+            .iter()
+            .min_by_key(|&&c| (self.card_weight(c), u32::from(c)))
+        {
+            return Some(*card);
+        }
+        // 兜底：避开能凑成炸弹的点数，再按牌力取最小。
+        let not_in_bomb = hand
+            .iter()
+            .copied()
+            .filter(|c| match self.card_rank_index(*c) {
+                Some(ri) => {
+                    hand.iter()
+                        .filter(|other| self.card_rank_index(**other) == Some(ri))
+                        .count()
+                        < 4
+                }
+                None => true,
+            });
+        not_in_bomb
+            .min_by_key(|&c| (self.card_weight(c), u32::from(c)))
+            .or_else(|| {
+                hand.iter()
+                    .min_by_key(|&&c| (self.card_weight(c), u32::from(c)))
+                    .copied()
+            })
     }
 
     /// 还贡动作：受贡方从手牌挑一张还给对应贡方；还完最后一对才进 play。
@@ -628,55 +669,6 @@ impl M0Engine {
         self.transition(&mut state, PHASE_PLAY)?;
         state.turn_seat = leader;
         Ok(state)
-    }
-
-    /// 还贡选牌：`ceiling=under-ten` 取不大于 10 的牌；全大于 10 按 `fallback`
-    /// （`smallest` / `largest`）兜底（§5.13 行 963）。
-    fn select_return_card(
-        &self,
-        state: &State,
-        seat: u8,
-        cfg: &crate::ruleset::model::TributeConfig,
-    ) -> Option<u16> {
-        let hand = self.hand_cards(state, seat)?;
-        let Some(ret) = cfg.return_.as_ref() else {
-            return hand.first().copied();
-        };
-        let ten_index = self
-            .ruleset
-            .deck
-            .ranks
-            .iter()
-            .position(|k| k.as_str() == "10")
-            .unwrap_or(8);
-        let under_ten: Vec<u16> = hand
-            .iter()
-            .copied()
-            .filter(|c| match self.card_rank_index(*c) {
-                Some(ri) => ri <= ten_index,
-                None => false, // 王不参与 under-ten 兜底
-            })
-            .collect();
-        let pool = match ret.ceiling {
-            crate::ruleset::model::ReturnCeiling::UnderTen => {
-                if under_ten.is_empty() {
-                    hand.clone()
-                } else {
-                    under_ten
-                }
-            }
-            crate::ruleset::model::ReturnCeiling::None => hand.clone(),
-        };
-        match ret.fallback {
-            crate::ruleset::model::ReturnFallback::Smallest => pool
-                .iter()
-                .min_by_key(|&&c| (self.card_weight(c), u32::from(c)))
-                .copied(),
-            crate::ruleset::model::ReturnFallback::Largest => pool
-                .iter()
-                .max_by_key(|&&c| (self.card_weight(c), u32::from(u16::MAX - c)))
-                .copied(),
-        }
     }
 
     /// 把一张牌从 `from` 手牌区移到 `to` 手牌区；牌不在源区报 `Internal`。
@@ -1923,6 +1915,11 @@ mod tests {
         assert!(allowed.contains(&tcard(&engine, 3)));
         assert!(allowed.contains(&tcard(&engine, 7)));
         assert!(!allowed.contains(&tcard(&engine, 9)), "J(9) 大于 10");
+        assert_eq!(
+            engine.tribute_return_default(&state),
+            Some(tcard(&engine, 0)),
+            "自动还贡取 <10 的最小牌（2）"
+        );
 
         let chosen = tcard(&engine, 7);
         state = engine
@@ -1930,6 +1927,30 @@ mod tests {
             .expect("自定义还贡 9");
         assert_eq!(state.tribute_events.last().unwrap().card, chosen);
         assert_eq!(state.phase, PHASE_PLAY);
+    }
+
+    #[test]
+    fn tribute_return_default_skips_bomb_rank_when_no_under_ten() {
+        // 受贡方手牌 J×4 + Q：没有 <10 的牌；J 是四张炸弹，兜底只能挑 Q。
+        let engine = classic_engine();
+        let prev = settled_prev(&engine, vec![0, 1, 2, 3]);
+        let mut state = engine.build_round_state(&prev, M0_SEED).expect("续发骨架");
+        set_hand(&engine, &mut state, 3, vec![tcard(&engine, 11)]);
+        let jacks: Vec<u16> = (0..4)
+            .map(|suit| patterns::card_id(&engine.ruleset, 9, suit, 0))
+            .collect();
+        let queen = patterns::card_id(&engine.ruleset, 10, 0, 0);
+        let mut hand = jacks;
+        hand.push(queen);
+        set_hand(&engine, &mut state, 0, hand);
+        engine.resolve_tribute(&mut state, &prev).expect("进贡");
+
+        assert_eq!(state.phase, PHASE_TRIBUTE);
+        assert_eq!(
+            engine.tribute_return_default(&state),
+            Some(queen),
+            "四张 J 构成炸弹，自动还贡应避开"
+        );
     }
 
     #[test]

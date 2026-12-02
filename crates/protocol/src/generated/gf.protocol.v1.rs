@@ -70,6 +70,14 @@ pub struct PlayPayload {
 /// pass 分支：空结构体，禁止带字段（§5.9 行 728）。
 #[derive(Clone, Copy, PartialEq, ::prost::Message)]
 pub struct PassPayload {}
+/// tribute-return 分支：受贡方从手牌挑一张还给贡方（M3 补充）。
+/// card 为牌 id（u16 域），必须落在服务端给出的还贡候选内。
+#[derive(Clone, Copy, PartialEq, ::prost::Message)]
+pub struct TributeReturnPayload {
+    /// 牌 id：u16（§5.12 行 813），proto3 落 uint32，域 0..=65535。
+    #[prost(uint32, tag = "1")]
+    pub card: u32,
+}
 /// C→S 提交动作（§5.9 行 714）。
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct SubmitAction {
@@ -86,19 +94,21 @@ pub struct SubmitAction {
     pub seat_seq: u64,
     #[prost(enumeration = "ActionKind", tag = "5")]
     pub kind: i32,
-    /// 真 oneof：play/pass 互斥。kind 与 payload 分支必须一致，服务端双向校验。
-    #[prost(oneof = "submit_action::Payload", tags = "6, 7")]
+    /// 真 oneof：play/pass/tribute_return 互斥。kind 与 payload 分支必须一致，服务端双向校验。
+    #[prost(oneof = "submit_action::Payload", tags = "6, 7, 8")]
     pub payload: ::core::option::Option<submit_action::Payload>,
 }
 /// Nested message and enum types in `SubmitAction`.
 pub mod submit_action {
-    /// 真 oneof：play/pass 互斥。kind 与 payload 分支必须一致，服务端双向校验。
+    /// 真 oneof：play/pass/tribute_return 互斥。kind 与 payload 分支必须一致，服务端双向校验。
     #[derive(Clone, PartialEq, ::prost::Oneof)]
     pub enum Payload {
         #[prost(message, tag = "6")]
         Play(super::PlayPayload),
         #[prost(message, tag = "7")]
         Pass(super::PassPayload),
+        #[prost(message, tag = "8")]
+        TributeReturn(super::TributeReturnPayload),
     }
 }
 /// C→S 心跳（§5.9 行 715）。客户端每 15 秒一次；30 秒内无该座位任何消息即判掉线。
@@ -326,13 +336,15 @@ pub struct TrusteeState {
     #[prost(string, tag = "3")]
     pub reason: ::prost::alloc::string::String,
 }
-/// 动作分型（§5.9 行 723–730）：kind 闭集只有 play/pass；
-/// tribute/return 不由玩家提交（§5.9 行 730），不在本枚举内。
+/// 动作分型（§5.9 行 723–730）：play/pass/tribute_return。
+/// 还贡由受贡方本人选牌并提交（M3 补充，§5.9 行 730 原「不由玩家提交」已被
+/// 2026-12-02 裁定取代）；15 秒未提交则由服务端按兜底口径自动还贡。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
 #[repr(i32)]
 pub enum ActionKind {
     Play = 0,
     Pass = 1,
+    TributeReturn = 2,
 }
 impl ActionKind {
     /// String value of the enum field names used in the ProtoBuf definition.
@@ -343,6 +355,7 @@ impl ActionKind {
         match self {
             Self::Play => "ACTION_KIND_PLAY",
             Self::Pass => "ACTION_KIND_PASS",
+            Self::TributeReturn => "ACTION_KIND_TRIBUTE_RETURN",
         }
     }
     /// Creates an enum from field names used in the ProtoBuf definition.
@@ -350,6 +363,7 @@ impl ActionKind {
         match value {
             "ACTION_KIND_PLAY" => Some(Self::Play),
             "ACTION_KIND_PASS" => Some(Self::Pass),
+            "ACTION_KIND_TRIBUTE_RETURN" => Some(Self::TributeReturn),
             _ => None,
         }
     }

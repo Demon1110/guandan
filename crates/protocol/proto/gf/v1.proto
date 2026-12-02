@@ -10,11 +10,13 @@ syntax = "proto3";
 
 package gf.protocol.v1;
 
-// 动作分型（§5.9 行 723–730）：kind 闭集只有 play/pass；
-// tribute/return 不由玩家提交（§5.9 行 730），不在本枚举内。
+// 动作分型（§5.9 行 723–730）：play/pass/tribute_return。
+// 还贡由受贡方本人选牌并提交（M3 补充，§5.9 行 730 原「不由玩家提交」已被
+// 2026-12-02 裁定取代）；15 秒未提交则由服务端按兜底口径自动还贡。
 enum ActionKind {
   ACTION_KIND_PLAY = 0;
   ACTION_KIND_PASS = 1;
+  ACTION_KIND_TRIBUTE_RETURN = 2;
 }
 
 // 相位（§5.14 行 908：lifecycle = deal/tribute/play/settle 四段，turn 是 play 内子阶段，不入枚举）。
@@ -82,6 +84,12 @@ message PlayPayload {
 // pass 分支：空结构体，禁止带字段（§5.9 行 728）。
 message PassPayload {}
 
+// tribute-return 分支：受贡方从手牌挑一张还给贡方（M3 补充）。
+// card 为牌 id（u16 域），必须落在服务端给出的还贡候选内。
+message TributeReturnPayload {
+  uint32 card = 1; // 牌 id：u16（§5.12 行 813），proto3 落 uint32，域 0..=65535。
+}
+
 // C→S 提交动作（§5.9 行 714）。
 message SubmitAction {
   string match_id = 1;
@@ -89,10 +97,11 @@ message SubmitAction {
   string request_id = 3; // 幂等键（§6.4）。
   uint64 seat_seq = 4; // 每座位单调递增，u64。
   ActionKind kind = 5;
-  // 真 oneof：play/pass 互斥。kind 与 payload 分支必须一致，服务端双向校验。
+  // 真 oneof：play/pass/tribute_return 互斥。kind 与 payload 分支必须一致，服务端双向校验。
   oneof payload {
     PlayPayload play = 6;
     PassPayload pass = 7;
+    TributeReturnPayload tribute_return = 8;
   }
 }
 

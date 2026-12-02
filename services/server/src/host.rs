@@ -1237,6 +1237,11 @@ fn action_of(msg: &pb::SubmitAction) -> Result<Action, ()> {
             Ok(Action::Play { cards })
         }
         (pb::ActionKind::Pass, Some(pb::submit_action::Payload::Pass(_))) => Ok(Action::Pass),
+        (pb::ActionKind::TributeReturn, Some(pb::submit_action::Payload::TributeReturn(ret))) => {
+            Ok(Action::TributeReturn {
+                card: u16::try_from(ret.card).map_err(|_| ())?,
+            })
+        }
         // `kind` 与分支不一致：服务端双向校验，直接拒。
         _ => Err(()),
     }
@@ -1266,6 +1271,31 @@ mod tests {
             Ok(Action::Play { cards }) => assert_eq!(cards, vec![0, 1]),
             other => panic!("期望 play，实际 {other:?}"),
         }
+    }
+
+    #[test]
+    fn tribute_return_action_maps_selected_card() {
+        let msg = pb::SubmitAction {
+            match_id: "m".to_owned(),
+            seat: 0,
+            request_id: "r-ret".to_owned(),
+            seat_seq: 1,
+            kind: pb::ActionKind::TributeReturn as i32,
+            payload: Some(pb::submit_action::Payload::TributeReturn(
+                pb::TributeReturnPayload { card: 23 },
+            )),
+        };
+        match action_of(&msg) {
+            Ok(Action::TributeReturn { card }) => assert_eq!(card, 23),
+            other => panic!("期望 tribute_return，实际 {other:?}"),
+        }
+
+        let wrong_kind = pb::SubmitAction {
+            kind: pb::ActionKind::TributeReturn as i32,
+            payload: Some(pb::submit_action::Payload::Pass(pb::PassPayload {})),
+            ..msg
+        };
+        assert!(action_of(&wrong_kind).is_err(), "kind 与分支不一致必须拒");
     }
 
     #[test]

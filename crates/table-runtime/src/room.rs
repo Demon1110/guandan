@@ -54,6 +54,8 @@ pub fn classic_judge(level_rank: Option<u8>) -> &'static gf_engine::endgame::Pat
 
 /// 动作窗口缺省值（规则集未声明 `timing` 时）：出牌 30s、断线宽限 40s、全离线 120s。
 pub const DEFAULT_TURN_MS: u64 = 30_000;
+/// 还贡窗口固定 15 秒（2026-12-02 裁定）：超时由服务端自动还贡。
+pub const TRIBUTE_WINDOW_MS: u64 = 15_000;
 pub const DEFAULT_GRACE_MS: u64 = 40_000;
 pub const DEFAULT_OFFLINE_ALL_MS: u64 = 120_000;
 
@@ -967,15 +969,11 @@ impl Room {
     }
 
     fn open_window(&mut self, now_ms: u64) {
-        let in_play = self
-            .state
-            .as_ref()
-            .map(|s| s.phase == PHASE_PLAY || s.phase == PHASE_TRIBUTE)
-            .unwrap_or(false);
-        self.turn_deadline_ms = if in_play {
-            Some(now_ms.saturating_add(self.turn_ms))
-        } else {
-            None
+        let phase = self.state.as_ref().map(|s| s.phase);
+        self.turn_deadline_ms = match phase {
+            Some(PHASE_TRIBUTE) => Some(now_ms.saturating_add(TRIBUTE_WINDOW_MS)),
+            Some(PHASE_PLAY) => Some(now_ms.saturating_add(self.turn_ms)),
+            _ => None,
         };
     }
 
@@ -1090,8 +1088,23 @@ impl Room {
         now_ms: u64,
         reason: AutoReason,
     ) -> Result<StepOutcome, RoomError> {
+        // 还贡超时托管：按 15 秒兜底口径选牌（<10 最小单张，否则最小非炸弹牌），
+        // 不能退化成「合法集首条」——那是引擎按牌力排的最大牌。
+        let tribute_default = if self
+            .state
+            .as_ref()
+            .is_some_and(|s| s.phase == PHASE_TRIBUTE)
+        {
+            self.engine()
+                .tribute_return_default(self.state()?)
+                .map(|card| Action::TributeReturn { card })
+        } else {
+            None
+        };
         let legal = self.legal_normalized()?;
-        let action = legal.into_iter().next().unwrap_or(Action::Pass);
+        let action = tribute_default
+            .or_else(|| legal.into_iter().next())
+            .unwrap_or(Action::Pass);
         self.apply_action(idx, action, now_ms, Some(reason))
     }
 
