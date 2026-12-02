@@ -1,0 +1,12 @@
+{
+  "name": "gf-rule-authoring",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "掼蛋 RuleSet 积木树 ↔ 源码文本（被 services/admin 规则页复用）",
+  "exports": "./src/index.js",
+  "types": "./src/index.d.ts",
+  "scripts": {
+    "test": "node --test test/"
+  }
+}
