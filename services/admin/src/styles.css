@@ -2244,3 +2244,52 @@ ul {
     grid-column: 1 / -1;
   }
 }
+
+.rule-mode-tabs {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 8px;
+}
+
+.rule-mode-tab {
+  padding: 5px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--line);
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  font-size: 12px;
+}
+
+.rule-mode-tab--active {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.recon-panel {
+  display: grid;
+  gap: 12px;
+}
+
+.recon-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+}
+
+.recon-diff {
+  font-size: 28px;
+  font-weight: 600;
+  margin: 2px 0;
+}
+
+.recon-diff--ok {
+  color: var(--ok, #2f855a);
+}
+
+.recon-diff--bad {
+  color: var(--danger, #c53030);
+}

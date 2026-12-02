@@ -183,6 +183,13 @@ export interface RuleValidation {
   ranAtMs: number;
 }
 
+/** 服务端 `/admin/rulesets/parse` 的返回：规范化 JSON + L1/L2 结论。 */
+export interface RuleParseResult {
+  blocks: Record<string, unknown>;
+  rulesetId: string;
+  validation: RuleValidation;
+}
+
 export interface RuleVersion {
   version: string;
   rulesetId: string;
@@ -226,4 +233,14 @@ export interface AuditEntry {
   actor: string;
   detail: Record<string, unknown>;
   createdAtMs: number;
+}
+
+/** §6.6 对账报表：三类表条数与差异，只比条数、不做业务勾兑。 */
+export interface ReconciliationReport {
+  settlementEvents: number;
+  roundRecords: number;
+  deadLettersPending: number;
+  difference: number;
+  balanced: boolean;
+  generatedAtMs: number;
 }

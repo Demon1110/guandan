@@ -3,7 +3,10 @@ import { computed, onMounted, reactive, ref } from "vue";
 import { ApiError, adminApi } from "../api";
 import ConfirmDialog from "../components/ConfirmDialog.vue";
 import DataState from "../components/DataState.vue";
+import RuleBlocksEditor from "../components/RuleBlocksEditor.vue";
 import StatusPill from "../components/StatusPill.vue";
+import { blocksFromRuleSet, blocksToRuleSet, defaultBlocks, toYaml } from "../../../../tools/rule-authoring/src/index.js";
+import type { RuleBlocks } from "../../../../tools/rule-authoring/src/index.js";
 import { formatDateTime, formatRelative } from "../lib/format";
 import { toast } from "../lib/toast";
 import type { RuleDeploy, RuleFinding, RuleValidation, RuleVersion } from "../types";
@@ -20,6 +23,54 @@ const sourceYaml = ref("");
 const registering = ref(false);
 const registerError = ref("");
 const registerFindings = ref<RuleFinding[]>([]);
+/** 积木是主视图；源码只是高级视图，切换时走服务端解析，不在前端造 YAML 解析器。 */
+const editorMode = ref<"blocks" | "source">("blocks");
+const blocks = ref<RuleBlocks>(defaultBlocks());
+const blocksError = ref("");
+const switching = ref(false);
+
+const canRegister = computed(() => {
+  if (!version.value.trim()) return false;
+  if (editorMode.value === "source") return sourceYaml.value.trim() !== "";
+  return true;
+});
+
+function syncSourceFromBlocks(): boolean {
+  try {
+    sourceYaml.value = toYaml(blocksToRuleSet(blocks.value));
+    blocksError.value = "";
+    return true;
+  } catch (err) {
+    blocksError.value = (err as Error).message;
+    return false;
+  }
+}
+
+async function switchMode(next: "blocks" | "source") {
+  if (next === editorMode.value) return;
+  if (next === "source") {
+    editorMode.value = "source";
+    if (!sourceYaml.value.trim() && !syncSourceFromBlocks()) return;
+    return;
+  }
+  switching.value = true;
+  try {
+    if (sourceYaml.value.trim()) {
+      const parsed = await adminApi.parseRuleSource(sourceYaml.value);
+      blocks.value = blocksFromRuleSet(parsed.blocks);
+      registerFindings.value = parsed.validation.findings ?? [];
+    } else {
+      blocks.value = defaultBlocks();
+    }
+    editorMode.value = "blocks";
+    blocksError.value = "";
+  } catch (err) {
+    registerError.value = err instanceof ApiError ? err.message : "源码解析失败。";
+    toast(registerError.value, "error");
+  } finally {
+    switching.value = false;
+  }
+}
 
 const canaryPercent = ref(10);
 const busyVersion = ref("");
@@ -116,6 +167,10 @@ async function register() {
     registerError.value = "请先填写版本号。";
     return;
   }
+  if (editorMode.value === "blocks" && !syncSourceFromBlocks()) {
+    registerError.value = `积木还不完整，先修正：${blocksError.value}`;
+    return;
+  }
   if (!sourceYaml.value.trim()) {
     registerError.value = "请粘贴规则集 YAML。";
     return;
@@ -126,6 +181,7 @@ async function register() {
     applyRule(response.rule);
     version.value = "";
     sourceYaml.value = "";
+    blocks.value = defaultBlocks();
     toast(`规则集 ${response.rule.version} 已注册，下一步跑 L1–L4 dry-run。`);
   } catch (err) {
     if (err instanceof ApiError) {
@@ -331,19 +387,53 @@ onMounted(load);
               </span>
             </label>
 
-            <label class="field">
-              <span class="field__label">规则集 YAML</span>
-              <textarea
-                v-model="sourceYaml"
-                class="input rule-editor"
-                spellcheck="false"
-                placeholder="rulesetId: guandan&#10;interpreter: guandan-v1&#10;seats: ..."
-                :disabled="registering"
+            <div class="field">
+              <div class="rule-mode-tabs" role="tablist" aria-label="规则编辑视图">
+                <button
+                  type="button"
+                  class="rule-mode-tab"
+                  :class="{ 'rule-mode-tab--active': editorMode === 'blocks' }"
+                  :aria-selected="editorMode === 'blocks'"
+                  :disabled="registering || switching"
+                  @click="switchMode('blocks')"
+                >
+                  积木编辑（主）
+                </button>
+                <button
+                  type="button"
+                  class="rule-mode-tab"
+                  :class="{ 'rule-mode-tab--active': editorMode === 'source' }"
+                  :aria-selected="editorMode === 'source'"
+                  :disabled="registering || switching"
+                  @click="switchMode('source')"
+                >
+                  源码编辑（高级）
+                </button>
+                <span class="field__hint">
+                  两种视图读写同一份 RuleSet；不承诺无损往返，源码只保证字段级等价。
+                </span>
+              </div>
+
+              <RuleBlocksEditor
+                v-if="editorMode === 'blocks'"
+                v-model="blocks"
+                :error="blocksError"
               />
-              <span class="field__hint">
-                只填草稿态本体，不要写发布态的 <code>version</code> 键；服务端会在建桌时独立锁定版本。
-              </span>
-            </label>
+              <template v-else>
+                <span class="field__label">规则集 YAML</span>
+                <textarea
+                  v-model="sourceYaml"
+                  class="input rule-editor"
+                  spellcheck="false"
+                  placeholder="rulesetId: guandan&#10;interpreter: guandan-v1&#10;seats: ..."
+                  :disabled="registering"
+                />
+                <span class="field__hint">
+                  只填草稿态本体，不要写发布态的 <code>version</code> 键；服务端会在建桌时独立锁定版本。
+                  切回积木视图会调用服务端解析并保留未覆盖字段。
+                </span>
+              </template>
+            </div>
 
             <p v-if="registerError" class="form-error" role="alert">{{ registerError }}</p>
             <ul v-if="registerFindings.length" class="finding-list">
@@ -358,7 +448,7 @@ onMounted(load);
               <button
                 class="btn btn--primary"
                 type="button"
-                :disabled="registering || !version.trim() || !sourceYaml.trim()"
+                :disabled="registering || !canRegister"
                 @click="register"
               >
                 <span v-if="registering" class="spinner spinner--inline" aria-hidden="true" />

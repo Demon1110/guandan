@@ -16,7 +16,9 @@ import type {
     InviteCreateResult,
     MatchPage,
     Overview,
+    ReconciliationReport,
     RuleDeploy,
+    RuleParseResult,
     RulesPage,
     RuleVersion,
     UserPage,
@@ -398,6 +400,14 @@ export const adminApi = {
     });
   },
 
+  /** 源码 → 积木：服务端解析 YAML 并跑 L1/L2，前端不常驻 YAML 解析器。 */
+  parseRuleSource(sourceYaml: string): Promise<RuleParseResult> {
+    return request("/admin/rulesets/parse", {
+      method: "POST",
+      body: { sourceYaml },
+    });
+  },
+
   dryRunRule(version: string): Promise<{ ok: boolean; job: DryRunJob }> {
     return request(`/admin/rulesets/${encodeURIComponent(version)}/dry-run`, {
       method: "POST",
@@ -428,6 +438,10 @@ export const adminApi = {
 
   rollbackRules(): Promise<{ ok: boolean; deploy: RuleDeploy; activeFullVersion: string }> {
     return request("/admin/rulesets/rollback", { method: "POST" });
+  },
+
+  reconciliation(): Promise<ReconciliationReport> {
+    return request("/admin/reconciliation");
   },
 
   audits(): Promise<{ items: AuditEntry[] }> {

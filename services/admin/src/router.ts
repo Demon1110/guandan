@@ -8,6 +8,7 @@ import InvitesView from "./views/InvitesView.vue";
 import LoginView from "./views/LoginView.vue";
 import MatchesView from "./views/MatchesView.vue";
 import OverviewView from "./views/OverviewView.vue";
+import ReconciliationView from "./views/ReconciliationView.vue";
 import RulesView from "./views/RulesView.vue";
 import UsersView from "./views/UsersView.vue";
 
@@ -53,6 +54,12 @@ const router = createRouter({
           name: "matches",
           component: MatchesView,
           meta: { title: "对局记录" },
+        },
+        {
+          path: "reconciliation",
+          name: "reconciliation",
+          component: ReconciliationView,
+          meta: { title: "每日对账" },
         },
         {
           path: "audits",
