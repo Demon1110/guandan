@@ -29,8 +29,59 @@ const SCHEMA_SQL: &str = concat!(
     "\n",
     include_str!("../migrations/0003_admin.sql"),
     "\n",
-    include_str!("../migrations/0004_ruleset.sql")
+    include_str!("../migrations/0004_ruleset.sql"),
+    "\n",
+    include_str!("../migrations/0005_invite_code.sql"),
+    "\n",
+    include_str!("../migrations/0006_admin_account.sql")
 );
+
+/// `admin_account` 行 → 内存结构（`totp_secret` 只在后台内部流转，接口不返回）。
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AdminAccount {
+    pub id: String,
+    pub phone_hash: String,
+    pub phone_tail4: String,
+    pub display_name: String,
+    /// `admin` / `researcher` / `readonly`，解析在 `admin` 模块做。
+    pub role: String,
+    pub totp_secret: String,
+    /// `active` / `disabled`。
+    pub status: String,
+    pub created_by: String,
+    pub created_at_ms: u64,
+    pub last_login_at_ms: Option<u64>,
+}
+
+/// `admin_account` 行 → 内存结构。
+fn row_to_admin_account(row: &sqlx::postgres::PgRow) -> AdminAccount {
+    AdminAccount {
+        id: row.get("id"),
+        phone_hash: row.get("phone_hash"),
+        phone_tail4: row.get("phone_tail4"),
+        display_name: row.get("display_name"),
+        role: row.get("role"),
+        totp_secret: row.get("totp_secret"),
+        status: row.get("status"),
+        created_by: row.get("created_by"),
+        created_at_ms: row.get::<i64, _>("created_at") as u64,
+        last_login_at_ms: row.get::<Option<i64>, _>("last_login_at").map(|v| v as u64),
+    }
+}
+
+/// `invite_code` 行 → 内存结构。
+fn row_to_invite(row: &sqlx::postgres::PgRow) -> InviteCodeRow {
+    InviteCodeRow {
+        code: row.get("code"),
+        created_by: row.get("created_by"),
+        created_at_ms: row.get::<i64, _>("created_at") as u64,
+        used_by: row.get("used_by"),
+        used_at_ms: row.get::<Option<i64>, _>("used_at").map(|v| v as u64),
+        expires_at_ms: row.get::<i64, _>("expires_at") as u64,
+        status: row.get("status"),
+    }
+}
 
 /// 一局里单个座位的落库行（`round_record.players` 的元素）。
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -140,6 +191,36 @@ pub enum DeadLetterRetryOutcome {
     NotFound,
     AlreadyResolved,
     Retried { round_no: u16 },
+}
+
+/// 邀请码行（§5.8 `invite_code`）：一码一用、7 天有效，无批次字段。
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InviteCodeRow {
+    pub code: String,
+    pub created_by: String,
+    pub created_at_ms: u64,
+    pub used_by: Option<String>,
+    pub used_at_ms: Option<u64>,
+    pub expires_at_ms: u64,
+    /// `active` / `used` / `revoked`。
+    pub status: String,
+}
+
+/// 邀请码兑换结果；调用方按它映射 404 / 410 / 200。
+#[derive(Clone, Debug)]
+pub enum InviteRedeemOutcome {
+    Ok(InviteCodeRow),
+    /// 从未发放。
+    Unknown,
+    /// 已过期，`expires_at_ms` 供客户端提示重发。
+    Expired {
+        expires_at_ms: u64,
+    },
+    /// 已被使用，`used_at_ms` 供运营核对。
+    Used {
+        used_at_ms: Option<u64>,
+    },
 }
 
 /// 存档事件：房间把「不可丢的事实」投给持久化任务，避免在房间锁里 await 数据库。
@@ -793,6 +874,181 @@ impl Store {
         .execute(pg)
         .await?;
         Ok(DeadLetterRetryOutcome::Retried { round_no })
+    }
+
+    /// 邀请码入库；`code` 主键冲突时返回错误，由调用方换码重试。
+    pub async fn insert_invite_code(&self, row: &InviteCodeRow) -> Result<(), sqlx::Error> {
+        let Some(pg) = &self.pg else {
+            return Ok(());
+        };
+        sqlx::query(
+            "INSERT INTO invite_code \
+             (code, created_by, created_at, used_by, used_at, expires_at, status) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7)",
+        )
+        .bind(&row.code)
+        .bind(&row.created_by)
+        .bind(row.created_at_ms as i64)
+        .bind(row.used_by.as_deref())
+        .bind(row.used_at_ms.map(|v| v as i64))
+        .bind(row.expires_at_ms as i64)
+        .bind(&row.status)
+        .execute(pg)
+        .await?;
+        Ok(())
+    }
+
+    /// 后台邀请码列表；`status` 为 `None` 时不过滤。
+    pub async fn list_invite_codes(
+        &self,
+        status: Option<&str>,
+        limit: i64,
+        offset: i64,
+    ) -> Result<(Vec<InviteCodeRow>, i64), sqlx::Error> {
+        let Some(pg) = &self.pg else {
+            return Ok((Vec::new(), 0));
+        };
+        let rows = sqlx::query(
+            "SELECT code, created_by, created_at, used_by, used_at, expires_at, status \
+             FROM invite_code \
+             WHERE $1::text IS NULL OR status = $1 \
+             ORDER BY created_at DESC LIMIT $2 OFFSET $3",
+        )
+        .bind(status)
+        .bind(limit)
+        .bind(offset)
+        .fetch_all(pg)
+        .await?;
+        let total: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM invite_code WHERE $1::text IS NULL OR status = $1",
+        )
+        .bind(status)
+        .fetch_one(pg)
+        .await?;
+        let items = rows.iter().map(row_to_invite).collect();
+        Ok((items, total))
+    }
+
+    /// 一码一用兑换：只有 `active` 且未过期才能占用，成功即写 `used_by`/`used_at`。
+    pub async fn redeem_invite_code(
+        &self,
+        code: &str,
+        now_ms: u64,
+        used_by: &str,
+    ) -> Result<InviteRedeemOutcome, sqlx::Error> {
+        let Some(pg) = &self.pg else {
+            return Ok(InviteRedeemOutcome::Unknown);
+        };
+        let updated = sqlx::query(
+            "UPDATE invite_code SET status = 'used', used_by = $2, used_at = $3 \
+             WHERE code = $1 AND status = 'active' AND expires_at > $3 \
+             RETURNING code, created_by, created_at, used_by, used_at, expires_at, status",
+        )
+        .bind(code)
+        .bind(used_by)
+        .bind(now_ms as i64)
+        .fetch_optional(pg)
+        .await?;
+        if let Some(row) = updated {
+            return Ok(InviteRedeemOutcome::Ok(row_to_invite(&row)));
+        }
+        let existing = sqlx::query(
+            "SELECT code, created_by, created_at, used_by, used_at, expires_at, status \
+             FROM invite_code WHERE code = $1",
+        )
+        .bind(code)
+        .fetch_optional(pg)
+        .await?;
+        let Some(row) = existing else {
+            return Ok(InviteRedeemOutcome::Unknown);
+        };
+        let row = row_to_invite(&row);
+        if row.status != "active" {
+            return Ok(InviteRedeemOutcome::Used {
+                used_at_ms: row.used_at_ms,
+            });
+        }
+        Ok(InviteRedeemOutcome::Expired {
+            expires_at_ms: row.expires_at_ms,
+        })
+    }
+
+    /// 兑换失败回滚：把刚占用的码退回 `active`。
+    pub async fn release_invite_code(&self, code: &str, used_by: &str) -> Result<(), sqlx::Error> {
+        let Some(pg) = &self.pg else {
+            return Ok(());
+        };
+        sqlx::query(
+            "UPDATE invite_code SET status = 'active', used_by = NULL, used_at = NULL \
+             WHERE code = $1 AND used_by = $2 AND status = 'used'",
+        )
+        .bind(code)
+        .bind(used_by)
+        .execute(pg)
+        .await?;
+        Ok(())
+    }
+
+    /// 后台账号入库；同一手机号只允许一个账号。
+    pub async fn insert_admin_account(&self, account: &AdminAccount) -> Result<(), sqlx::Error> {
+        let Some(pg) = &self.pg else {
+            return Ok(());
+        };
+        sqlx::query(
+            "INSERT INTO admin_account \
+             (id, phone_hash, phone_tail4, display_name, role, totp_secret, status, \
+              created_by, created_at, last_login_at) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
+        )
+        .bind(&account.id)
+        .bind(&account.phone_hash)
+        .bind(&account.phone_tail4)
+        .bind(&account.display_name)
+        .bind(&account.role)
+        .bind(&account.totp_secret)
+        .bind(&account.status)
+        .bind(&account.created_by)
+        .bind(account.created_at_ms as i64)
+        .bind(account.last_login_at_ms.map(|v| v as i64))
+        .execute(pg)
+        .await?;
+        Ok(())
+    }
+
+    /// 启动时恢复全部后台账号（含已停用，方便后台列表核对）。
+    pub async fn list_admin_accounts(&self) -> Result<Vec<AdminAccount>, sqlx::Error> {
+        let Some(pg) = &self.pg else {
+            return Ok(Vec::new());
+        };
+        let rows = sqlx::query(
+            "SELECT id, phone_hash, phone_tail4, display_name, role, totp_secret, status, \
+                    created_by, created_at, last_login_at \
+             FROM admin_account ORDER BY created_at ASC",
+        )
+        .fetch_all(pg)
+        .await?;
+        Ok(rows.iter().map(row_to_admin_account).collect())
+    }
+
+    /// 改角色 / 停用 / 重置 TOTP / 记最近登录，一次写全。
+    pub async fn update_admin_account(&self, account: &AdminAccount) -> Result<(), sqlx::Error> {
+        let Some(pg) = &self.pg else {
+            return Ok(());
+        };
+        sqlx::query(
+            "UPDATE admin_account SET display_name = $2, role = $3, status = $4, \
+                    totp_secret = $5, last_login_at = $6 \
+             WHERE id = $1",
+        )
+        .bind(&account.id)
+        .bind(&account.display_name)
+        .bind(&account.role)
+        .bind(&account.status)
+        .bind(&account.totp_secret)
+        .bind(account.last_login_at_ms.map(|v| v as i64))
+        .execute(pg)
+        .await?;
+        Ok(())
     }
 
     /// 后台概览统计；`since_ms` 用于「近 24h」。

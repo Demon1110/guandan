@@ -1,11 +1,19 @@
 import type {
     AdjustRatingResult,
+    AdminAccount,
+    AdminAccountCreateResult,
+    AdminAccountList,
+    AdminLoginResult,
+    AdminRole,
     AdminSession,
     AdminUser,
     AuditEntry,
     DeadLetterPage,
     DryRunJob,
     GameSetting,
+    InviteCodePage,
+    InviteCodeStatus,
+    InviteCreateResult,
     MatchPage,
     Overview,
     RuleDeploy,
@@ -147,6 +155,42 @@ function describeError(status: number, reason: string): string {
       return "该版本已有 dry-run 在跑，请等它结束。";
     case "DRY_RUN_NOT_FOUND":
       return "dry-run 任务不存在或服务端已重启，报告已丢失。";
+    case "INVITE_NOTE_TOO_LONG":
+      return "备注最多 40 字。";
+    case "INVITE_STATUS_INVALID":
+      return "邀请码状态取值不合法。";
+    case "INVITE_CODE_UNKNOWN":
+      return "邀请码不存在，请核对后重试。";
+    case "INVITE_CODE_EXPIRED":
+      return "邀请码已过期（有效期 7 天），请让运营重新发一个。";
+    case "INVITE_CODE_USED":
+      return "邀请码已被使用；一码一用，请换一个。";
+    case "ADMIN_FORBIDDEN":
+      return "当前角色没有该操作权限。";
+    case "REPLAY_NOT_FOUND":
+      return "没有这桌的回放：场次不存在或服务端已重启、房间已释放。";
+    case "REPLAY_NOT_FINISHED":
+      return "这局还没结束，结束后才能导出回放。";
+    case "REPLAY_FAILED":
+      return "回放包构建失败，请让研发看服务端日志。";
+    case "ADMIN_LOGIN_FAILED":
+      return "手机号或动态码不正确。";
+    case "ADMIN_TOTP_INVALID":
+      return "动态码不正确或已过期，请用验证器重新取一个。";
+    case "ADMIN_ACCOUNT_DISABLED":
+      return "该后台账号已被停用，请联系管理员。";
+    case "ACCOUNT_PHONE_EXISTS":
+      return "这个手机号已经有后台账号了；一个手机号只能建一个。";
+    case "ACCOUNT_ROLE_INVALID":
+      return "角色只能是管理员、研发或只读。";
+    case "ACCOUNT_STATUS_INVALID":
+      return "账号状态只能是启用或停用。";
+    case "ACCOUNT_NAME_INVALID":
+      return "显示名需为 1–24 个字符。";
+    case "ACCOUNT_NOT_FOUND":
+      return "账号不存在，可能已被移除。";
+    case "LAST_ADMIN_PROTECTED":
+      return "这是最后一个启用中的管理员，不能再停用或降级。";
     default:
       if (status === 401) return "登录已失效，请重新登录。";
       if (status === 503) return "服务暂不可用，请稍后重试。";
@@ -154,7 +198,98 @@ function describeError(status: number, reason: string): string {
   }
 }
 
+/**
+ * 下载后台回放包：`fetch` 直接取二进制，因为 zip 不能走 JSON 那条 `request`。
+ * 失败时仍按统一 reason 文案报错，401 与页面其它地方一样清令牌。
+ */
+export async function downloadAdminReplay(matchId: string): Promise<void> {
+  const token = getToken();
+  const url = `${API_BASE}/admin/replays/${encodeURIComponent(matchId)}`;
+  let response: Response;
+  try {
+    response = await fetch(url, {
+      headers: token ? { authorization: `Bearer ${token}` } : {},
+    });
+  } catch {
+    throw new ApiError(0, "NETWORK", "连接不到服务端，请确认接口服务已启动。");
+  }
+  if (!response.ok) {
+    let reason = "";
+    let payload: unknown = null;
+    try {
+      payload = await response.json();
+      if (payload && typeof payload === "object" && "reason" in payload) {
+        reason = String((payload as { reason: unknown }).reason);
+      }
+    } catch {
+      reason = "";
+    }
+    if (response.status === 401) {
+      clearToken();
+      window.dispatchEvent(new CustomEvent("gf-admin-unauthorized"));
+    }
+    throw new ApiError(response.status, reason, describeError(response.status, reason), payload);
+  }
+  const blob = await response.blob();
+  const objectUrl = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = objectUrl;
+  link.download = `${matchId}-replay.zip`;
+  document.body.append(link);
+  link.click();
+  link.remove();
+  URL.revokeObjectURL(objectUrl);
+}
+
 export const adminApi = {
+  login(phone: string, code: string): Promise<AdminLoginResult> {
+    return request<AdminLoginResult>("/admin/auth/login", {
+      method: "POST",
+      body: { phone, code },
+    });
+  },
+
+  accounts(): Promise<AdminAccountList> {
+    return request<AdminAccountList>("/admin/accounts");
+  },
+
+  createAccount(body: {
+    phone: string;
+    displayName: string;
+    role: AdminRole;
+  }): Promise<AdminAccountCreateResult> {
+    return request<AdminAccountCreateResult>("/admin/accounts", {
+      method: "POST",
+      body,
+    });
+  },
+
+  patchAccount(
+    accountId: string,
+    patch: {
+      role?: AdminRole;
+      status?: "active" | "disabled";
+      displayName?: string;
+      resetTotp?: boolean;
+    },
+  ): Promise<{
+    ok: boolean;
+    account: AdminAccount;
+    totpSecret?: string;
+    otpauthUrl?: string;
+  }> {
+    return request(`/admin/accounts/${encodeURIComponent(accountId)}`, {
+      method: "PATCH",
+      body: patch,
+    });
+  },
+
+  deleteAccount(accountId: string): Promise<{ ok: boolean; account: AdminAccount }> {
+    return request(`/admin/accounts/${encodeURIComponent(accountId)}`, {
+      method: "DELETE",
+    });
+  },
+
   session(): Promise<AdminSession> {
     return request<AdminSession>("/admin/session");
   },
@@ -214,6 +349,21 @@ export const adminApi = {
       `/admin/dead-letters/${encodeURIComponent(settlementId)}/retry`,
       { method: "POST" },
     );
+  },
+
+  createInviteCode(note: string): Promise<InviteCreateResult> {
+    return request<InviteCreateResult>("/admin/invite-codes", {
+      method: "POST",
+      body: { note },
+    });
+  },
+
+  inviteCodes(params: {
+    status: InviteCodeStatus | "all";
+    page: number;
+    pageSize: number;
+  }): Promise<InviteCodePage> {
+    return request<InviteCodePage>("/admin/invite-codes", { query: params });
   },
 
   games(): Promise<{ items: GameSetting[] }> {

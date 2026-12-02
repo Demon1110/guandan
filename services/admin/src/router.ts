@@ -1,8 +1,10 @@
 import { createRouter, createWebHashHistory } from "vue-router";
 import { getToken } from "./api";
 import AdminLayout from "./layouts/AdminLayout.vue";
+import AccountsView from "./views/AccountsView.vue";
 import AuditsView from "./views/AuditsView.vue";
 import GamesView from "./views/GamesView.vue";
+import InvitesView from "./views/InvitesView.vue";
 import LoginView from "./views/LoginView.vue";
 import MatchesView from "./views/MatchesView.vue";
 import OverviewView from "./views/OverviewView.vue";
@@ -57,6 +59,18 @@ const router = createRouter({
           name: "audits",
           component: AuditsView,
           meta: { title: "审计日志" },
+        },
+        {
+          path: "accounts",
+          name: "accounts",
+          component: AccountsView,
+          meta: { title: "后台账号" },
+        },
+        {
+          path: "invites",
+          name: "invites",
+          component: InvitesView,
+          meta: { title: "手动发码" },
         },
       ],
     },

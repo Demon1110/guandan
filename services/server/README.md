@@ -152,10 +152,15 @@ cargo clippy -p gf-server --all-targets -- -D warnings
 
 ## 运营后台接口（`services/admin` 用）
 
-后台令牌独立于玩家 JWT：请求头 `Authorization: Bearer <GF_ADMIN_TOKEN>`。令牌留空时所有
-`/api/admin/*` 返回 `503 ADMIN_DISABLED`；缺失或错误返回 `401 ADMIN_UNAUTHORIZED`。
-写操作可选带 `X-Admin-Actor: <操作者>`（1–32 字符，缺省记 `admin`），会原样写进审计的
-`actor` 字段，用来区分同一令牌下的值班人。
+后台鉴权有两种凭据：
+
+- **后台账号会话**：`POST /api/admin/auth/login` 用手机号 + 6 位 TOTP 换 8 小时 token，按账号角色校验权限。
+- **引导令牌**：`Authorization: Bearer <GF_ADMIN_TOKEN>`，等价于管理员；适合首台机器与本地联调。
+  令牌留空时所有 `/api/admin/*` 返回 `503 ADMIN_DISABLED`；缺失或错误返回 `401 ADMIN_UNAUTHORIZED`。
+
+角色矩阵（服务端判定，前端隐藏按钮只是体验）：管理员全权；研发可看、可编辑规则草稿、可导出回放；
+只读只能查看。越权统一 `403 ADMIN_FORBIDDEN`。写操作可选带 `X-Admin-Actor: <操作者>`（1–32 字符，
+缺省记 `admin`），会原样写进审计的 `actor` 字段。
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
@@ -178,6 +183,15 @@ cargo clippy -p gf-server --all-targets -- -D warnings
 | `POST` | `/api/admin/rulesets/{version}/promote` | 切为全量；保留一层 `previousFull` |
 | `POST` | `/api/admin/rulesets/rollback` | 回滚到上一版；没有上一版则回内置经典 |
 | `GET` | `/api/admin/audits` | 最近 100 条后台写操作审计 |
+| `POST` | `/api/admin/auth/login` | `{phone, code}`；手机号 + TOTP 动态码换 8 小时会话，`{token, expiresAtMs, role}` |
+| `GET` | `/api/admin/accounts` | 后台账号清单（只回尾号 4 位，绝不回 TOTP 密钥） |
+| `POST` | `/api/admin/accounts` | `{phone, displayName, role}`；建号并返回**一次性** `totpSecret` 与 `otpauthUrl` |
+| `PATCH` | `/api/admin/accounts/{id}` | `{role?, status?, displayName?, resetTotp?}`；重置时返回新密钥 |
+| `DELETE` | `/api/admin/accounts/{id}` | 软删（置 `disabled`），旧会话立即失效；最后一个启用中管理员受保护 |
+| `POST` | `/api/admin/invite-codes` | `{note?}`；发 8 位大写字母数字码，7 天有效、一码一用 |
+| `GET` | `/api/admin/invite-codes` | `status`（`active` / `used` / `all`）+ `page` / `pageSize` |
+| `GET` | `/api/admin/replays/{matchId}` | 导出 ZIP 回放包；管理员与研发可用，导出写审计 |
+| `POST` | `/api/auth/invite` | 玩家侧兑换：`{inviteCode, phone, clientVersion}`；成功即绑定手机号并登录 |
 
 配置边界（M2 最小管理台）：
 

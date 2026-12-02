@@ -28,6 +28,7 @@ use tokio::sync::{Mutex, RwLock};
 
 use crate::auth::Profile;
 use crate::lobby::Mode;
+use crate::store::AdminAccount;
 use crate::store::{DeadLetterRetryOutcome, RuleDeployRow, RuleVersionRow};
 use crate::{now_unix_ms, App};
 
@@ -178,7 +179,239 @@ pub struct AdminAudit {
     pub created_at_ms: u64,
 }
 
-/// 概览统计；PG 不可用时只填 `Auth` 能提供的那几项。
+/// 后台角色（§8.1 三角色矩阵）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AdminRole {
+    /// 管理员（产品负责人本人）：全部动作。
+    Admin,
+    /// 研发：可看、可编辑草稿、可导出回放，不可发布/运营处置。
+    Researcher,
+    /// 只读（外部审计/临时旁观）：只读，不导出回放。
+    Readonly,
+}
+
+impl AdminRole {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Admin => "admin",
+            Self::Researcher => "researcher",
+            Self::Readonly => "readonly",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "admin" => Some(Self::Admin),
+            "researcher" => Some(Self::Researcher),
+            "readonly" => Some(Self::Readonly),
+            _ => None,
+        }
+    }
+
+    /// 权限矩阵的唯一实现；前端隐藏按钮只是体验，判定必须在这里。
+    pub fn allows(self, perm: AdminPerm) -> bool {
+        match perm {
+            AdminPerm::View => true,
+            AdminPerm::EditRuleset | AdminPerm::ExportReplay => {
+                matches!(self, Self::Admin | Self::Researcher)
+            }
+            AdminPerm::PublishRules
+            | AdminPerm::ModeratePlayer
+            | AdminPerm::IssueInvite
+            | AdminPerm::ManageAccounts => self == Self::Admin,
+        }
+    }
+}
+
+/// 后台权限点；与 §8.1 动作逐条对应，不按端点另造语义。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AdminPerm {
+    /// 查看 RuleSet、房间、账号、对局、审计。
+    View,
+    /// 编辑 RuleSet 草稿、跑 dry-run。
+    EditRuleset,
+    /// 灰度 / 全量 / 回滚、玩法配置。
+    PublishRules,
+    /// 导出回放包（含他人手牌，属敏感导出）。
+    ExportReplay,
+    /// 踢人 / 封号 / 人工改分 / 死信补写。
+    ModeratePlayer,
+    /// 手动发码。
+    IssueInvite,
+    /// 管理后台账号。
+    ManageAccounts,
+}
+
+/// 一次后台请求的身份：`name` 进审计，`role` 决定能做什么。
+#[derive(Clone, Debug)]
+pub struct AdminActor {
+    pub name: String,
+    pub role: AdminRole,
+    /// 账号会话登录时带账号 id；引导令牌（`GF_ADMIN_TOKEN`）为 `None`。
+    pub account_id: Option<String>,
+}
+
+/// 邀请码有效期：7 天（§6.7）。
+pub const INVITE_CODE_TTL_MS: u64 = 7 * 24 * 60 * 60 * 1_000;
+
+/// 8 位大写字母数字，去掉易混的 I/O/0/1；长度 32 与 256 整除，取模无偏。
+const INVITE_ALPHABET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+
+/// 后台会话有效期：8 小时（§8.2）。
+pub const ADMIN_SESSION_TTL_MS: u64 = 8 * 60 * 60 * 1_000;
+
+/// TOTP 时间步长：30 秒；允许前后各 1 步，容忍手机时钟漂移。
+const TOTP_STEP_SECS: u64 = 30;
+const TOTP_WINDOW_STEPS: u64 = 1;
+
+const BASE32_ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+
+/// 生成 20 字节的 TOTP 密钥并编码为 base32（无填充，便于手抄进验证器）。
+pub fn generate_totp_secret() -> String {
+    use rand::RngCore;
+    let mut bytes = [0u8; 20];
+    rand::rng().fill_bytes(&mut bytes);
+    base32_encode(&bytes)
+}
+
+fn base32_encode(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len().div_ceil(5) * 8);
+    for chunk in bytes.chunks(5) {
+        let mut buffer = [0u8; 5];
+        buffer[..chunk.len()].copy_from_slice(chunk);
+        let value = u64::from(buffer[0]) << 32
+            | u64::from(buffer[1]) << 24
+            | u64::from(buffer[2]) << 16
+            | u64::from(buffer[3]) << 8
+            | u64::from(buffer[4]);
+        let chars = (chunk.len() * 8).div_ceil(5);
+        for index in 0..chars {
+            let shift = 35 - index * 5;
+            let digit = ((value >> shift) & 0x1f) as usize;
+            out.push(BASE32_ALPHABET[digit] as char);
+        }
+    }
+    out
+}
+
+fn base32_decode(raw: &str) -> Option<Vec<u8>> {
+    let cleaned: Vec<u8> = raw
+        .bytes()
+        .filter(|byte| !byte.is_ascii_whitespace() && *byte != b'=')
+        .map(|byte| byte.to_ascii_uppercase())
+        .collect();
+    if cleaned.is_empty() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(cleaned.len() * 5 / 8);
+    let mut buffer: u32 = 0;
+    let mut bits: u32 = 0;
+    for byte in cleaned {
+        let value = BASE32_ALPHABET
+            .iter()
+            .position(|candidate| *candidate == byte)? as u32;
+        buffer = (buffer << 5) | value;
+        bits += 5;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((buffer >> bits) as u8);
+        }
+    }
+    Some(out)
+}
+
+fn totp_at(key: &[u8], step: u64) -> Option<String> {
+    use hmac::Mac as _;
+    let mut mac = hmac::Hmac::<sha1::Sha1>::new_from_slice(key).ok()?;
+    mac.update(&step.to_be_bytes());
+    let digest = mac.finalize().into_bytes();
+    let offset = usize::from(digest[19] & 0x0f);
+    let binary = (u32::from(digest[offset]) & 0x7f) << 24
+        | u32::from(digest[offset + 1]) << 16
+        | u32::from(digest[offset + 2]) << 8
+        | u32::from(digest[offset + 3]);
+    Some(format!("{:06}", binary % 1_000_000))
+}
+
+/// 当前时刻的 6 位动态码；`secret` 为 base32（大小写、空格与 `=` 都容忍）。
+pub fn totp_code(secret: &str, now_ms: u64) -> Option<String> {
+    let key = base32_decode(secret)?;
+    totp_at(&key, now_ms / 1_000 / TOTP_STEP_SECS)
+}
+
+/// 校验动态码：接受当前步与前后各一步，最多比对 3 次且都走定长比较。
+fn verify_totp(secret: &str, code: &str, now_ms: u64) -> bool {
+    let code = code.trim();
+    if code.len() != 6 || !code.bytes().all(|byte| byte.is_ascii_digit()) {
+        return false;
+    }
+    let Some(key) = base32_decode(secret) else {
+        return false;
+    };
+    let step = now_ms / 1_000 / TOTP_STEP_SECS;
+    (step.saturating_sub(TOTP_WINDOW_STEPS)..=step + TOTP_WINDOW_STEPS)
+        .filter_map(|candidate| totp_at(&key, candidate))
+        .any(|candidate| constant_eq(candidate.as_bytes(), code.as_bytes()))
+}
+
+/// 后台会话声明；签名密钥由管理令牌派生，令牌轮换即全端下线。
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct AdminSessionClaims {
+    /// 账号 id（`acc_...`）。
+    sub: String,
+    name: String,
+    role: AdminRole,
+    /// 过期时刻（毫秒）。
+    exp: u64,
+}
+
+fn admin_session_secret(app: &App) -> String {
+    format!("gf-admin-session:{}", app.cfg.admin_token.trim())
+}
+
+fn issue_admin_session(app: &App, account: &AdminAccount, now_ms: u64) -> (String, u64) {
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use base64::Engine as _;
+    use hmac::Mac as _;
+    let exp = now_ms + ADMIN_SESSION_TTL_MS;
+    let claims = AdminSessionClaims {
+        sub: account.id.clone(),
+        name: account.display_name.clone(),
+        role: AdminRole::parse(&account.role).unwrap_or(AdminRole::Readonly),
+        exp,
+    };
+    let payload = URL_SAFE_NO_PAD.encode(
+        serde_json::to_string(&claims)
+            .unwrap_or_else(|_| "{}".to_owned())
+            .as_bytes(),
+    );
+    let mut mac = hmac::Hmac::<sha2::Sha256>::new_from_slice(admin_session_secret(app).as_bytes())
+        .expect("HMAC 密钥长度无限制");
+    mac.update(payload.as_bytes());
+    let signature = URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes());
+    (format!("{payload}.{signature}"), exp)
+}
+
+fn verify_admin_session(app: &App, token: &str) -> Option<AdminSessionClaims> {
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use base64::Engine as _;
+    use hmac::Mac as _;
+    let (payload, signature) = token.split_once('.')?;
+    let signature = URL_SAFE_NO_PAD.decode(signature).ok()?;
+    let mut mac =
+        hmac::Hmac::<sha2::Sha256>::new_from_slice(admin_session_secret(app).as_bytes()).ok()?;
+    mac.update(payload.as_bytes());
+    if !constant_eq(mac.finalize().into_bytes().as_slice(), &signature) {
+        return None;
+    }
+    let raw = URL_SAFE_NO_PAD.decode(payload).ok()?;
+    let claims: AdminSessionClaims = serde_json::from_slice(&raw).ok()?;
+    if claims.exp <= now_unix_ms() {
+        return None;
+    }
+    Some(claims)
+}
 #[derive(Clone, Debug, Default)]
 pub struct AdminStats {
     pub users_total: i64,
@@ -215,6 +448,13 @@ pub struct AdminState {
     room_seq: AtomicU64,
     dry_runs: Mutex<Vec<DryRunJob>>,
     dry_seq: AtomicU64,
+    /// 未接 PG 时的邀请码内存副本；接了 PG 就以表为准。
+    invite_codes: Mutex<Vec<crate::store::InviteCodeRow>>,
+    /// 后台账号镜像；启动时从 PG 恢复，增删改先写这里再落库。
+    ///
+    /// 用 `std::sync::RwLock`（而不是 tokio 的）是因为鉴权在同步路径上，
+    /// 每次只取一把短锁读内存，绝不跨 await 持有。
+    accounts: std::sync::RwLock<Vec<AdminAccount>>,
 }
 
 impl Default for AdminState {
@@ -228,6 +468,8 @@ impl Default for AdminState {
             room_seq: AtomicU64::new(1),
             dry_runs: Mutex::new(Vec::new()),
             dry_seq: AtomicU64::new(1),
+            invite_codes: Mutex::new(Vec::new()),
+            accounts: std::sync::RwLock::new(Vec::new()),
         }
     }
 }
@@ -417,6 +659,126 @@ impl AdminState {
             .collect()
     }
 
+    /// 未接 PG 时把邀请码写进内存副本（接了 PG 以表为准，内存也留一份给同进程读）。
+    pub async fn push_invite_code(&self, row: crate::store::InviteCodeRow) {
+        let mut list = self.invite_codes.lock().await;
+        list.insert(0, row);
+        list.truncate(500);
+    }
+
+    /// 邀请码列表；`status` 为 `None` 时不过滤。
+    pub async fn invite_code_list(
+        &self,
+        status: Option<&str>,
+        limit: usize,
+        offset: usize,
+    ) -> Vec<crate::store::InviteCodeRow> {
+        let list = self.invite_codes.lock().await;
+        list.iter()
+            .filter(|row| status.is_none_or(|s| row.status == s))
+            .skip(offset)
+            .take(limit)
+            .cloned()
+            .collect()
+    }
+
+    /// 内存模式的一码一用消费；接了 PG 时由 `store.redeem_invite_code` 负责。
+    pub async fn take_invite_code(
+        &self,
+        code: &str,
+        now_ms: u64,
+        used_by: &str,
+    ) -> crate::store::InviteRedeemOutcome {
+        use crate::store::{InviteCodeRow, InviteRedeemOutcome};
+        let mut list = self.invite_codes.lock().await;
+        let Some(row) = list.iter_mut().find(|row| row.code == code) else {
+            return InviteRedeemOutcome::Unknown;
+        };
+        if row.status != "active" {
+            return InviteRedeemOutcome::Used {
+                used_at_ms: row.used_at_ms,
+            };
+        }
+        if row.expires_at_ms <= now_ms {
+            return InviteRedeemOutcome::Expired {
+                expires_at_ms: row.expires_at_ms,
+            };
+        }
+        row.status = "used".to_owned();
+        row.used_by = Some(used_by.to_owned());
+        row.used_at_ms = Some(now_ms);
+        let snapshot: InviteCodeRow = row.clone();
+        InviteRedeemOutcome::Ok(snapshot)
+    }
+
+    /// 兑换失败时的回滚：把码退回 `active`（只允许退回自己刚占用的那一条）。
+    pub async fn release_invite_code(&self, code: &str, used_by: &str) {
+        let mut list = self.invite_codes.lock().await;
+        if let Some(row) = list.iter_mut().find(|row| row.code == code) {
+            if row.used_by.as_deref() == Some(used_by) && row.status == "used" {
+                row.status = "active".to_owned();
+                row.used_by = None;
+                row.used_at_ms = None;
+            }
+        }
+    }
+
+    /// 启动时用 PG 里的账号覆盖内存镜像。
+    pub fn restore_accounts(&self, rows: Vec<AdminAccount>) {
+        match self.accounts.write() {
+            Ok(mut guard) => *guard = rows,
+            Err(poisoned) => *poisoned.into_inner() = rows,
+        }
+    }
+
+    /// 后台账号列表（含已停用，供管理员核对）。
+    pub fn accounts(&self) -> Vec<AdminAccount> {
+        match self.accounts.read() {
+            Ok(guard) => guard.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        }
+    }
+
+    pub fn find_account_by_id(&self, id: &str) -> Option<AdminAccount> {
+        self.accounts().into_iter().find(|account| account.id == id)
+    }
+
+    pub fn find_account_by_phone_hash(&self, phone_hash: &str) -> Option<AdminAccount> {
+        self.accounts()
+            .into_iter()
+            .find(|account| account.phone_hash == phone_hash)
+    }
+
+    pub fn add_account(&self, account: AdminAccount) {
+        match self.accounts.write() {
+            Ok(mut guard) => guard.push(account),
+            Err(poisoned) => poisoned.into_inner().push(account),
+        }
+    }
+
+    /// 按 id 覆盖内存镜像；返回是否找到。
+    pub fn update_account(&self, account: AdminAccount) -> bool {
+        let mut accounts = match self.accounts.write() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if let Some(slot) = accounts.iter_mut().find(|item| item.id == account.id) {
+            *slot = account;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// 除 `excluding` 外还有几个启用中的管理员；用于「不能删到没人」。
+    pub fn active_admin_count_excluding(&self, excluding: Option<&str>) -> usize {
+        self.accounts()
+            .iter()
+            .filter(|account| account.status == "active" && account.role == "admin")
+            .filter(|account| Some(account.id.as_str()) != excluding)
+            .count()
+    }
+
     /// 记一条审计并放进内存；返回副本供 PG 持久化。
     pub async fn record_audit(
         &self,
@@ -475,10 +837,27 @@ pub fn router() -> Router<std::sync::Arc<App>> {
             post(promote_ruleset),
         )
         .route("/api/admin/rulesets/rollback", post(rollback_ruleset))
+        .route(
+            "/api/admin/invite-codes",
+            get(list_invite_codes).post(create_invite_code),
+        )
+        .route("/api/admin/replays/{match_id}", get(export_replay))
+        .route("/api/admin/auth/login", post(admin_login))
+        .route(
+            "/api/admin/accounts",
+            get(list_accounts).post(create_account),
+        )
+        .route(
+            "/api/admin/accounts/{account_id}",
+            patch(patch_admin_account).delete(delete_admin_account),
+        )
 }
 
 /// 管理令牌校验：空令牌 = 后台关闭；缺失/不符统一 401。
-fn check_admin(app: &App, headers: &HeaderMap) -> Result<(), Box<Response>> {
+///
+/// 共享令牌等价于「管理员」角色，用于引导与本地联调；后台账号体系接通后，
+/// 账号会话按自身角色走同一条 `require`。
+fn admin_actor(app: &App, headers: &HeaderMap) -> Result<AdminActor, Box<Response>> {
     if app.cfg.admin_token.trim().is_empty() {
         return Err(Box::new(
             (
@@ -500,10 +879,46 @@ fn check_admin(app: &App, headers: &HeaderMap) -> Result<(), Box<Response>> {
     let Some(provided) = provided else {
         return Err(Box::new(unauthorized("ADMIN_UNAUTHORIZED")));
     };
-    if !constant_eq(provided.as_bytes(), app.cfg.admin_token.trim().as_bytes()) {
-        return Err(Box::new(unauthorized("ADMIN_UNAUTHORIZED")));
+    if constant_eq(provided.as_bytes(), app.cfg.admin_token.trim().as_bytes()) {
+        // 引导令牌：等价于管理员，供首台机器与本地联调使用。
+        return Ok(AdminActor {
+            name: actor_from_headers(headers),
+            role: AdminRole::Admin,
+            account_id: None,
+        });
     }
-    Ok(())
+    let Some(claims) = verify_admin_session(app, provided) else {
+        return Err(Box::new(unauthorized("ADMIN_UNAUTHORIZED")));
+    };
+    let Some(account) = app.admin.find_account_by_id(&claims.sub) else {
+        // 账号被删（或换了库）时，旧会话立即失效。
+        return Err(Box::new(unauthorized("ADMIN_UNAUTHORIZED")));
+    };
+    if account.status != "active" {
+        return Err(Box::new(unauthorized("ADMIN_ACCOUNT_DISABLED")));
+    }
+    let role = AdminRole::parse(&account.role)
+        .ok_or_else(|| Box::new(unauthorized("ADMIN_ACCOUNT_DISABLED")))?;
+    Ok(AdminActor {
+        name: account.display_name,
+        role,
+        account_id: Some(account.id),
+    })
+}
+
+/// 按权限点校验；越权统一 403 `ADMIN_FORBIDDEN`（不泄露端点是否存在）。
+fn require(app: &App, headers: &HeaderMap, perm: AdminPerm) -> Result<AdminActor, Box<Response>> {
+    let actor = admin_actor(app, headers)?;
+    if !actor.role.allows(perm) {
+        return Err(Box::new(
+            (
+                StatusCode::FORBIDDEN,
+                Json(json!({"reason": "ADMIN_FORBIDDEN"})),
+            )
+                .into_response(),
+        ));
+    }
+    Ok(actor)
 }
 
 fn unauthorized(reason: &str) -> Response {
@@ -527,20 +942,24 @@ fn storage_unavailable() -> Response {
 }
 
 async fn session(State(app): State<std::sync::Arc<App>>, headers: HeaderMap) -> Response {
-    if let Err(resp) = check_admin(&app, &headers) {
-        return *resp;
-    }
+    let actor = match require(&app, &headers, AdminPerm::View) {
+        Ok(actor) => actor,
+        Err(resp) => return *resp,
+    };
     Json(json!({
         "ok": true,
         "gameId": DEFAULT_GAME_ID,
         "rulesetVersion": active_ruleset_version(&app).await,
         "serverTimeMs": now_unix_ms(),
+        "actor": actor.name,
+        "role": actor.role.as_str(),
+        "accountId": actor.account_id,
     }))
     .into_response()
 }
 
 async fn overview(State(app): State<std::sync::Arc<App>>, headers: HeaderMap) -> Response {
-    if let Err(resp) = check_admin(&app, &headers) {
+    if let Err(resp) = require(&app, &headers, AdminPerm::View) {
         return *resp;
     }
     let now = now_unix_ms();
@@ -593,7 +1012,7 @@ async fn rooms(
     headers: HeaderMap,
     Query(query): Query<PageQuery>,
 ) -> Response {
-    if let Err(resp) = check_admin(&app, &headers) {
+    if let Err(resp) = require(&app, &headers, AdminPerm::View) {
         return *resp;
     }
     let page = query.page.unwrap_or(1).max(1);
@@ -740,7 +1159,7 @@ async fn users(
     headers: HeaderMap,
     Query(query): Query<UsersQuery>,
 ) -> Response {
-    if let Err(resp) = check_admin(&app, &headers) {
+    if let Err(resp) = require(&app, &headers, AdminPerm::View) {
         return *resp;
     }
     let keyword = query.keyword.trim().to_lowercase();
@@ -810,7 +1229,7 @@ async fn update_user(
     Path(player_id): Path<String>,
     Json(body): Json<UserPatch>,
 ) -> Response {
-    if let Err(resp) = check_admin(&app, &headers) {
+    if let Err(resp) = require(&app, &headers, AdminPerm::ModeratePlayer) {
         return *resp;
     }
     if let Some(status) = body.status.as_deref() {
@@ -927,7 +1346,7 @@ async fn adjust_user_rating(
     Path(player_id): Path<String>,
     Json(body): Json<AdjustRatingRequest>,
 ) -> Response {
-    if let Err(resp) = check_admin(&app, &headers) {
+    if let Err(resp) = require(&app, &headers, AdminPerm::ModeratePlayer) {
         return *resp;
     }
     if body.delta == 0 || body.delta.unsigned_abs() > 1000 {
@@ -1015,7 +1434,7 @@ async fn dead_letters(
     headers: HeaderMap,
     Query(query): Query<DeadLetterQuery>,
 ) -> Response {
-    if let Err(resp) = check_admin(&app, &headers) {
+    if let Err(resp) = require(&app, &headers, AdminPerm::View) {
         return *resp;
     }
     let Some(store) = app.store().filter(|store| store.pg_enabled()) else {
@@ -1055,7 +1474,7 @@ async fn retry_dead_letter(
     headers: HeaderMap,
     Path(settlement_id): Path<String>,
 ) -> Response {
-    if let Err(resp) = check_admin(&app, &headers) {
+    if let Err(resp) = require(&app, &headers, AdminPerm::ModeratePlayer) {
         return *resp;
     }
     let Some(store) = app.store().filter(|store| store.pg_enabled()) else {
@@ -1109,6 +1528,589 @@ async fn retry_dead_letter(
     }
 }
 
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct InviteCreateBody {
+    /// 备注（给运营自己看，不进审计以外的任何判定），0–40 字。
+    #[serde(default)]
+    note: String,
+}
+
+/// 生成 8 位大写字母数字码；32 字符表与 256 整除，取模无偏。
+fn generate_invite_code() -> String {
+    use rand::RngCore;
+    let mut bytes = [0u8; 8];
+    rand::rng().fill_bytes(&mut bytes);
+    bytes
+        .iter()
+        .map(|b| INVITE_ALPHABET[usize::from(*b) % INVITE_ALPHABET.len()] as char)
+        .collect()
+}
+
+/// 发一个码：管理员专属，一码一用，7 天有效（§6.7）。
+async fn create_invite_code(
+    State(app): State<std::sync::Arc<App>>,
+    headers: HeaderMap,
+    Json(body): Json<InviteCreateBody>,
+) -> Response {
+    use crate::store::InviteCodeRow;
+    let actor = match require(&app, &headers, AdminPerm::IssueInvite) {
+        Ok(actor) => actor,
+        Err(resp) => return *resp,
+    };
+    let note = body.note.trim();
+    if note.chars().count() > 40 {
+        return bad_request("INVITE_NOTE_TOO_LONG");
+    }
+    let now = now_unix_ms();
+    let expires_at_ms = now + INVITE_CODE_TTL_MS;
+    let store = app.store().filter(|store| store.pg_enabled());
+    let mut created: Option<InviteCodeRow> = None;
+    for _ in 0..8 {
+        let row = InviteCodeRow {
+            code: generate_invite_code(),
+            created_by: actor.name.clone(),
+            created_at_ms: now,
+            used_by: None,
+            used_at_ms: None,
+            expires_at_ms,
+            status: "active".to_owned(),
+        };
+        let in_memory = app
+            .admin
+            .invite_code_list(Some("active"), 500, 0)
+            .await
+            .iter()
+            .any(|item| item.code == row.code);
+        if in_memory {
+            continue;
+        }
+        match store {
+            Some(store) => match store.insert_invite_code(&row).await {
+                Ok(()) => {
+                    created = Some(row);
+                    break;
+                }
+                Err(err) => {
+                    // 唯一键撞车就换一个码；其余错误直接报存储不可用。
+                    if err.to_string().contains("duplicate key") {
+                        continue;
+                    }
+                    eprintln!("[admin] 邀请码落库失败：{err}");
+                    return storage_unavailable();
+                }
+            },
+            None => {
+                created = Some(row);
+                break;
+            }
+        }
+    }
+    let Some(row) = created else {
+        return storage_unavailable();
+    };
+    app.admin.push_invite_code(row.clone()).await;
+    let audit = app
+        .admin
+        .record_audit(
+            "invite.create",
+            &row.code,
+            json!({"expiresAtMs": row.expires_at_ms, "note": note}),
+            &actor.name,
+        )
+        .await;
+    persist_audit(&app, &audit).await;
+    Json(json!({
+        "ok": true,
+        "code": row.code,
+        "createdAtMs": row.created_at_ms,
+        "expiresAtMs": row.expires_at_ms,
+        "createdBy": row.created_by,
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct InviteListQuery {
+    status: Option<String>,
+    page: Option<u32>,
+    page_size: Option<u32>,
+}
+
+/// 已发码列表；只作核对，不做批次管理。
+async fn list_invite_codes(
+    State(app): State<std::sync::Arc<App>>,
+    headers: HeaderMap,
+    Query(query): Query<InviteListQuery>,
+) -> Response {
+    use crate::store::InviteCodeRow;
+    let actor = match require(&app, &headers, AdminPerm::IssueInvite) {
+        Ok(actor) => actor,
+        Err(resp) => return *resp,
+    };
+    let _ = actor;
+    let status = match query.status.as_deref() {
+        None | Some("") | Some("all") => None,
+        Some("active") | Some("used") | Some("revoked") => query.status.as_deref(),
+        Some(_) => return bad_request("INVITE_STATUS_INVALID"),
+    };
+    let page = query.page.unwrap_or(1).max(1);
+    let page_size = query.page_size.unwrap_or(20).clamp(1, 100);
+    let offset = usize::try_from((page - 1).saturating_mul(page_size)).unwrap_or(0);
+    let limit = usize::try_from(page_size).unwrap_or(20);
+    let (items, total): (Vec<InviteCodeRow>, u64) =
+        match app.store().filter(|store| store.pg_enabled()) {
+            Some(store) => match store
+                .list_invite_codes(status, limit as i64, offset as i64)
+                .await
+            {
+                Ok((rows, total)) => (rows, total.max(0) as u64),
+                Err(err) => {
+                    eprintln!("[admin] 邀请码列表查询失败：{err}");
+                    return storage_unavailable();
+                }
+            },
+            None => {
+                let all = app.admin.invite_code_list(status, 500, 0).await;
+                let total = all.len() as u64;
+                let items = all.into_iter().skip(offset).take(limit).collect();
+                (items, total)
+            }
+        };
+    Json(json!({
+        "items": items,
+        "total": total,
+        "page": page,
+        "pageSize": page_size,
+    }))
+    .into_response()
+}
+
+/// 后台导出回放包（§7.1 一键导出 / §8.3 仅管理员与研发可导）。
+///
+/// 与玩家侧 `GET /api/replays/{matchId}` 的区别：不要求是这桌的玩家，
+/// 但要过后台权限与审计；包本身仍是同一份脱敏回放包。
+async fn export_replay(
+    State(app): State<std::sync::Arc<App>>,
+    headers: HeaderMap,
+    Path(match_id): Path<String>,
+) -> Response {
+    use axum::response::IntoResponse as _;
+    let actor = match require(&app, &headers, AdminPerm::ExportReplay) {
+        Ok(actor) => actor,
+        Err(resp) => return *resp,
+    };
+    let Some(room) = app.room(&match_id).await else {
+        return not_found("REPLAY_NOT_FOUND");
+    };
+    match room.export_replay().await {
+        Ok(pkg) => {
+            if !pkg.verified {
+                eprintln!("[admin] {match_id} 重放末态与权威不一致，包仍导出待排查");
+            }
+            let audit = app
+                .admin
+                .record_audit(
+                    "replay.export",
+                    &match_id,
+                    json!({
+                        "verified": pkg.verified,
+                        "steps": pkg.steps,
+                        "finalHash": pkg.final_hash,
+                        "bytes": pkg.bytes.len(),
+                    }),
+                    &actor.name,
+                )
+                .await;
+            persist_audit(&app, &audit).await;
+            let mut response = axum::body::Bytes::from(pkg.bytes).into_response();
+            let resp_headers = response.headers_mut();
+            resp_headers.insert(
+                axum::http::header::CONTENT_TYPE,
+                axum::http::HeaderValue::from_static("application/zip"),
+            );
+            if let Ok(value) = axum::http::HeaderValue::from_str(&format!(
+                "attachment; filename=\"{}-replay.zip\"",
+                match_id.replace(|c: char| c == '"' || c == '\\', "")
+            )) {
+                resp_headers.insert(axum::http::header::CONTENT_DISPOSITION, value);
+            }
+            response
+        }
+        Err(crate::ReplayExportError::NotFinished) => (
+            StatusCode::CONFLICT,
+            Json(json!({"reason": "REPLAY_NOT_FINISHED"})),
+        )
+            .into_response(),
+        Err(crate::ReplayExportError::Build(err)) => {
+            eprintln!("[admin] {match_id} 回放导出失败：{err}");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"reason": "REPLAY_FAILED"})),
+            )
+                .into_response()
+        }
+    }
+}
+
+#[cfg(test)]
+mod totp_tests {
+    use super::*;
+
+    /// RFC 6238 附录 B 的 SHA-1 向量：T=59s 的 8 位结果 94287082，截 6 位为 287082。
+    /// 这条用例保证我们算出的码和手机验证器 App 一致，而不是「自己跟自己一致」。
+    #[test]
+    fn matches_rfc6238_reference_vector() {
+        let key = b"12345678901234567890";
+        let secret = base32_encode(key);
+        let code = totp_at(key, 59 / TOTP_STEP_SECS).expect("TOTP");
+        assert_eq!(code, "287082");
+        assert!(verify_totp(&secret, &code, 59_000));
+        assert!(!verify_totp(&secret, "000000", 59_000));
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AdminLoginBody {
+    phone: String,
+    /// 6 位 TOTP 动态码。
+    code: String,
+}
+
+/// `POST /api/admin/auth/login`：手机号 + 动态码换 8 小时后台会话。
+///
+/// 账号不存在与动态码错误统一回 `ADMIN_LOGIN_FAILED`，避免枚举管理员手机号。
+async fn admin_login(
+    State(app): State<std::sync::Arc<App>>,
+    Json(body): Json<AdminLoginBody>,
+) -> Response {
+    let now = now_unix_ms();
+    let Some(phone) = crate::auth::normalize_phone(&body.phone) else {
+        return unauthorized("ADMIN_LOGIN_FAILED");
+    };
+    let Some(phone_hash) = app.auth.phone_hash(&phone) else {
+        return unauthorized("ADMIN_LOGIN_FAILED");
+    };
+    let Some(mut account) = app.admin.find_account_by_phone_hash(&phone_hash) else {
+        return unauthorized("ADMIN_LOGIN_FAILED");
+    };
+    if account.status != "active" {
+        return unauthorized("ADMIN_ACCOUNT_DISABLED");
+    }
+    if !verify_totp(&account.totp_secret, &body.code, now) {
+        return unauthorized("ADMIN_TOTP_INVALID");
+    }
+
+    account.last_login_at_ms = Some(now);
+    let _ = app.admin.update_account(account.clone());
+    if let Some(store) = app.store().filter(|store| store.pg_enabled()) {
+        if let Err(err) = store.update_admin_account(&account).await {
+            eprintln!("[admin] 记录登录时间失败：{err}");
+        }
+    }
+    let (token, expires_at_ms) = issue_admin_session(&app, &account, now);
+    let role = AdminRole::parse(&account.role).unwrap_or(AdminRole::Readonly);
+    let audit = app
+        .admin
+        .record_audit(
+            "account.login",
+            &account.id,
+            json!({"phoneTail4": account.phone_tail4, "role": role.as_str()}),
+            &account.display_name,
+        )
+        .await;
+    persist_audit(&app, &audit).await;
+    Json(json!({
+        "token": token,
+        "expiresAtMs": expires_at_ms,
+        "role": role.as_str(),
+        "displayName": account.display_name,
+        "phoneTail4": account.phone_tail4,
+    }))
+    .into_response()
+}
+
+/// 账号对外视图：绝不带 `totpSecret`，只给尾 4 位。
+fn account_view(account: &AdminAccount) -> Value {
+    json!({
+        "id": account.id,
+        "phoneTail4": account.phone_tail4,
+        "displayName": account.display_name,
+        "role": account.role,
+        "status": account.status,
+        "createdBy": account.created_by,
+        "createdAtMs": account.created_at_ms,
+        "lastLoginAtMs": account.last_login_at_ms,
+    })
+}
+
+fn validate_display_name(raw: &str) -> Option<String> {
+    let name = raw.trim();
+    if name.is_empty() || name.chars().count() > 24 {
+        return None;
+    }
+    Some(name.to_owned())
+}
+
+async fn list_accounts(State(app): State<std::sync::Arc<App>>, headers: HeaderMap) -> Response {
+    if let Err(resp) = require(&app, &headers, AdminPerm::View) {
+        return *resp;
+    }
+    let items: Vec<Value> = app.admin.accounts().iter().map(account_view).collect();
+    Json(json!({"items": items})).into_response()
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AdminAccountCreateBody {
+    phone: String,
+    display_name: String,
+    role: String,
+}
+
+fn random_hex(bytes: usize) -> String {
+    use rand::RngCore;
+    let mut buf = vec![0u8; bytes];
+    rand::rng().fill_bytes(&mut buf);
+    buf.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// `POST /api/admin/accounts`：管理员建号，返回一次性的 TOTP secret。
+async fn create_account(
+    State(app): State<std::sync::Arc<App>>,
+    headers: HeaderMap,
+    Json(body): Json<AdminAccountCreateBody>,
+) -> Response {
+    let actor = match require(&app, &headers, AdminPerm::ManageAccounts) {
+        Ok(actor) => actor,
+        Err(resp) => return *resp,
+    };
+    let Some(phone) = crate::auth::normalize_phone(&body.phone) else {
+        return bad_request("PHONE_INVALID");
+    };
+    let Some(phone_hash) = app.auth.phone_hash(&phone) else {
+        return bad_request("PHONE_INVALID");
+    };
+    let phone_tail4: String = phone.chars().skip(phone.chars().count() - 4).collect();
+    let Some(display_name) = validate_display_name(&body.display_name) else {
+        return bad_request("ACCOUNT_NAME_INVALID");
+    };
+    let Some(role) = AdminRole::parse(&body.role) else {
+        return bad_request("ACCOUNT_ROLE_INVALID");
+    };
+    if app.admin.find_account_by_phone_hash(&phone_hash).is_some() {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({"reason": "ACCOUNT_PHONE_EXISTS"})),
+        )
+            .into_response();
+    }
+
+    let now = now_unix_ms();
+    let secret = generate_totp_secret();
+    let account = AdminAccount {
+        id: format!("acc_{}", random_hex(8)),
+        phone_hash,
+        phone_tail4: phone_tail4.clone(),
+        display_name: display_name.clone(),
+        role: role.as_str().to_owned(),
+        totp_secret: secret.clone(),
+        status: "active".to_owned(),
+        created_by: actor.name.clone(),
+        created_at_ms: now,
+        last_login_at_ms: None,
+    };
+    if let Some(store) = app.store().filter(|store| store.pg_enabled()) {
+        if let Err(err) = store.insert_admin_account(&account).await {
+            eprintln!("[admin] 后台账号落库失败：{err}");
+            // 唯一索引撞车也走这里：并发建同一手机号时，后者失败是正确结果。
+            if err.to_string().contains("duplicate key") {
+                return (
+                    StatusCode::CONFLICT,
+                    Json(json!({"reason": "ACCOUNT_PHONE_EXISTS"})),
+                )
+                    .into_response();
+            }
+            return storage_unavailable();
+        }
+    }
+    app.admin.add_account(account.clone());
+    let audit = app
+        .admin
+        .record_audit(
+            "account.create",
+            &account.id,
+            json!({
+                "phoneTail4": phone_tail4,
+                "role": role.as_str(),
+                "displayName": display_name,
+            }),
+            &actor.name,
+        )
+        .await;
+    persist_audit(&app, &audit).await;
+    Json(json!({
+        "ok": true,
+        "account": account_view(&account),
+        "totpSecret": secret,
+        "otpauthUrl": format!(
+            "otpauth://totp/gf-admin:{phone_tail4}?secret={secret}&issuer=gf-admin&period=30&digits=6"
+        ),
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct AdminAccountPatchBody {
+    role: Option<String>,
+    status: Option<String>,
+    display_name: Option<String>,
+    #[serde(default)]
+    reset_totp: bool,
+}
+
+/// `PATCH /api/admin/accounts/{id}`：改角色 / 停启用 / 改名 / 重置动态码。
+async fn patch_admin_account(
+    State(app): State<std::sync::Arc<App>>,
+    headers: HeaderMap,
+    Path(account_id): Path<String>,
+    Json(body): Json<AdminAccountPatchBody>,
+) -> Response {
+    let actor = match require(&app, &headers, AdminPerm::ManageAccounts) {
+        Ok(actor) => actor,
+        Err(resp) => return *resp,
+    };
+    let Some(mut account) = app.admin.find_account_by_id(&account_id) else {
+        return not_found("ACCOUNT_NOT_FOUND");
+    };
+
+    let mut new_role: Option<AdminRole> = None;
+    if let Some(raw) = body.role.as_deref() {
+        let Some(role) = AdminRole::parse(raw) else {
+            return bad_request("ACCOUNT_ROLE_INVALID");
+        };
+        new_role = Some(role);
+    }
+    let mut new_status: Option<String> = None;
+    if let Some(raw) = body.status.as_deref() {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "active" | "disabled" => new_status = Some(raw.trim().to_ascii_lowercase()),
+            _ => return bad_request("ACCOUNT_STATUS_INVALID"),
+        }
+    }
+    let new_name = match body.display_name.as_deref() {
+        Some(raw) => match validate_display_name(raw) {
+            Some(name) => Some(name),
+            None => return bad_request("ACCOUNT_NAME_INVALID"),
+        },
+        None => None,
+    };
+
+    // 不能把最后一个启用中的管理员降级或停用，否则后台再也进不去。
+    let losing_admin = (new_role.is_some_and(|role| role != AdminRole::Admin)
+        || new_status.as_deref() == Some("disabled"))
+        && account.role == "admin"
+        && account.status == "active";
+    if losing_admin && app.admin.active_admin_count_excluding(Some(&account.id)) == 0 {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({"reason": "LAST_ADMIN_PROTECTED"})),
+        )
+            .into_response();
+    }
+
+    if let Some(role) = new_role {
+        account.role = role.as_str().to_owned();
+    }
+    if let Some(status) = new_status {
+        account.status = status;
+    }
+    if let Some(name) = new_name {
+        account.display_name = name;
+    }
+    if body.reset_totp {
+        account.totp_secret = generate_totp_secret();
+    }
+
+    let _ = app.admin.update_account(account.clone());
+    if let Some(store) = app.store().filter(|store| store.pg_enabled()) {
+        if let Err(err) = store.update_admin_account(&account).await {
+            eprintln!("[admin] 后台账号更新落库失败：{err}");
+            return storage_unavailable();
+        }
+    }
+    let audit = app
+        .admin
+        .record_audit(
+            "account.update",
+            &account.id,
+            json!({
+                "role": account.role,
+                "status": account.status,
+                "resetTotp": body.reset_totp,
+            }),
+            &actor.name,
+        )
+        .await;
+    persist_audit(&app, &audit).await;
+    let mut response = json!({"ok": true, "account": account_view(&account)});
+    if body.reset_totp {
+        response["totpSecret"] = json!(account.totp_secret);
+        response["otpauthUrl"] = json!(format!(
+            "otpauth://totp/gf-admin:{}?secret={}&issuer=gf-admin&period=30&digits=6",
+            account.phone_tail4, account.totp_secret
+        ));
+    }
+    Json(response).into_response()
+}
+
+/// `DELETE /api/admin/accounts/{id}`：软删（停用），保留行供审计追溯。
+async fn delete_admin_account(
+    State(app): State<std::sync::Arc<App>>,
+    headers: HeaderMap,
+    Path(account_id): Path<String>,
+) -> Response {
+    let actor = match require(&app, &headers, AdminPerm::ManageAccounts) {
+        Ok(actor) => actor,
+        Err(resp) => return *resp,
+    };
+    let Some(mut account) = app.admin.find_account_by_id(&account_id) else {
+        return not_found("ACCOUNT_NOT_FOUND");
+    };
+    if account.role == "admin"
+        && account.status == "active"
+        && app.admin.active_admin_count_excluding(Some(&account.id)) == 0
+    {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({"reason": "LAST_ADMIN_PROTECTED"})),
+        )
+            .into_response();
+    }
+    account.status = "disabled".to_owned();
+    let _ = app.admin.update_account(account.clone());
+    if let Some(store) = app.store().filter(|store| store.pg_enabled()) {
+        if let Err(err) = store.update_admin_account(&account).await {
+            eprintln!("[admin] 后台账号停用落库失败：{err}");
+            return storage_unavailable();
+        }
+    }
+    let audit = app
+        .admin
+        .record_audit(
+            "account.disable",
+            &account.id,
+            json!({"phoneTail4": account.phone_tail4}),
+            &actor.name,
+        )
+        .await;
+    persist_audit(&app, &audit).await;
+    Json(json!({"ok": true, "account": account_view(&account)})).into_response()
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct GamesQuery {
@@ -1121,7 +2123,7 @@ async fn games(
     headers: HeaderMap,
     Query(query): Query<GamesQuery>,
 ) -> Response {
-    if let Err(resp) = check_admin(&app, &headers) {
+    if let Err(resp) = require(&app, &headers, AdminPerm::View) {
         return *resp;
     }
     let setting = app.admin.setting().await;
@@ -1172,7 +2174,7 @@ async fn update_game(
     Path(game_id): Path<String>,
     Json(body): Json<GamePatch>,
 ) -> Response {
-    if let Err(resp) = check_admin(&app, &headers) {
+    if let Err(resp) = require(&app, &headers, AdminPerm::PublishRules) {
         return *resp;
     }
     if game_id != DEFAULT_GAME_ID {
@@ -1251,7 +2253,7 @@ async fn matches(
     headers: HeaderMap,
     Query(query): Query<PageQuery>,
 ) -> Response {
-    if let Err(resp) = check_admin(&app, &headers) {
+    if let Err(resp) = require(&app, &headers, AdminPerm::View) {
         return *resp;
     }
     let page = query.page.unwrap_or(1).max(1);
@@ -1303,7 +2305,7 @@ struct CanaryRuleRequest {
 }
 
 async fn list_rulesets(State(app): State<std::sync::Arc<App>>, headers: HeaderMap) -> Response {
-    if let Err(resp) = check_admin(&app, &headers) {
+    if let Err(resp) = require(&app, &headers, AdminPerm::View) {
         return *resp;
     }
     let deploy = app.admin.deploy().await;
@@ -1325,7 +2327,7 @@ async fn register_ruleset(
     headers: HeaderMap,
     Json(body): Json<RegisterRuleRequest>,
 ) -> Response {
-    if let Err(resp) = check_admin(&app, &headers) {
+    if let Err(resp) = require(&app, &headers, AdminPerm::EditRuleset) {
         return *resp;
     }
     let version = body.version.trim();
@@ -1431,7 +2433,7 @@ async fn start_dry_run(
     headers: HeaderMap,
     Path(version): Path<String>,
 ) -> Response {
-    if let Err(resp) = check_admin(&app, &headers) {
+    if let Err(resp) = require(&app, &headers, AdminPerm::EditRuleset) {
         return *resp;
     }
     let Some(rule) = app.admin.rule(&version).await else {
@@ -1525,7 +2527,7 @@ async fn get_dry_run(
     headers: HeaderMap,
     Path(job_id): Path<String>,
 ) -> Response {
-    if let Err(resp) = check_admin(&app, &headers) {
+    if let Err(resp) = require(&app, &headers, AdminPerm::View) {
         return *resp;
     }
     match app.admin.dry_run_job(&job_id).await {
@@ -1540,7 +2542,7 @@ async fn canary_ruleset(
     Path(version): Path<String>,
     Json(body): Json<CanaryRuleRequest>,
 ) -> Response {
-    if let Err(resp) = check_admin(&app, &headers) {
+    if let Err(resp) = require(&app, &headers, AdminPerm::PublishRules) {
         return *resp;
     }
     if !(1..=50).contains(&body.percent) {
@@ -1623,7 +2625,7 @@ async fn promote_ruleset(
     headers: HeaderMap,
     Path(version): Path<String>,
 ) -> Response {
-    if let Err(resp) = check_admin(&app, &headers) {
+    if let Err(resp) = require(&app, &headers, AdminPerm::PublishRules) {
         return *resp;
     }
     let Some(rule) = app.admin.rule(&version).await else {
@@ -1704,7 +2706,7 @@ async fn promote_ruleset(
 }
 
 async fn rollback_ruleset(State(app): State<std::sync::Arc<App>>, headers: HeaderMap) -> Response {
-    if let Err(resp) = check_admin(&app, &headers) {
+    if let Err(resp) = require(&app, &headers, AdminPerm::PublishRules) {
         return *resp;
     }
     let mut deploy = app.admin.deploy().await;
@@ -1840,14 +2842,14 @@ async fn persist_deploy(app: &App, deploy: &RuleDeploy) -> Result<(), ()> {
 }
 
 async fn audits(State(app): State<std::sync::Arc<App>>, headers: HeaderMap) -> Response {
-    if let Err(resp) = check_admin(&app, &headers) {
+    if let Err(resp) = require(&app, &headers, AdminPerm::View) {
         return *resp;
     }
     let items = app.admin.audits(100).await;
     Json(json!({"items": items})).into_response()
 }
 
-async fn persist_audit(app: &App, audit: &AdminAudit) {
+pub(crate) async fn persist_audit(app: &App, audit: &AdminAudit) {
     let Some(store) = app.store().filter(|store| store.pg_enabled()) else {
         return;
     };

@@ -25,7 +25,10 @@ npm install
 npm run dev
 ```
 
-打开 <http://localhost:5180/>，在登录页输入管理令牌（本地默认 `gf-dev-admin-token`）即可进入。
+打开 <http://localhost:5180/>，两种登录方式：
+
+- **账号登录**：手机号 + 验证器里的 6 位动态码，会话 8 小时；
+- **管理令牌**：输入 `GF_ADMIN_TOKEN`（本地默认 `gf-dev-admin-token`），等价于管理员，适合引导与联调。
 
 开发服务器把 `/api` 代理到 `http://127.0.0.1:8080`（见 `vite.config.ts`）；接口服务换端口时改代理目标，或给前端配 `VITE_API_BASE`。
 
@@ -35,19 +38,21 @@ npm run dev
 | --- | --- |
 | `VITE_API_BASE` | 接口前缀，默认 `/api`。前后端分开部署、又没走同域反代时用它指向完整地址 |
 
-管理令牌不写进前端代码：登录成功后只存在当前标签页的 `sessionStorage`（键 `gf.admin.token`），关标签页即失效。接口返回 401 时前端会清掉令牌并跳回登录页。
+管理令牌 / 账号会话都不写进前端代码：登录成功后只存在当前标签页的 `sessionStorage`（键 `gf.admin.token`），会话 8 小时或关标签页即失效。接口返回 401 时前端会清掉令牌并跳回登录页。
 
 ## 页面
 
 | 路由 | 页面 | 能做什么 |
 | --- | --- | --- |
-| `/#/login` | 登录 | 校验管理令牌 |
+| `/#/login` | 登录 | 手机号 + TOTP 动态码，或管理令牌 |
 | `/#/` | 总览 | 账号规模、近 24h 新增与对局、在线房间、存储与 Redis 状态、当前玩法摘要 |
 | `/#/users` | 用户管理 | 按玩家 ID / 昵称 / 手机尾号检索，按启用状态筛选，分页，启用或禁用账号 |
 | `/#/games` | 玩法配置 | 展示名、对外开关、开放模式（休闲 / 排位 / 混合）、结算续局间隔；保存后立即生效 |
 | `/#/rules` | 规则发布 | 注册规则集源码（L1/L2 即时校验）、异步 dry-run L1–L4、按比例灰度、全量与一键回滚；展示四级校验结果与 findings |
-| `/#/matches` | 对局记录 | 已结束场次只读列表：场次、模式、胜方、结束原因、开始时间、时长 |
+| `/#/matches` | 对局记录 | 已结束场次列表：场次、模式、胜方、结束原因、开始时间、时长；每场可导出 ZIP 回放包（写审计） |
 | `/#/audits` | 审计日志 | 最近 100 条后台写操作，按用户 / 玩法筛选 |
+| `/#/invites` | 手动发码 | 短信故障兜底：发 8 位、7 天有效、一码一用的邀请码，并核对已发码状态 |
+| `/#/accounts` | 后台账号 | 建号（返回一次性 TOTP 密钥）、改角色、停启用、重置动态码；最后一个管理员受保护 |
 
 几处业务边界，界面里也写明了：
 
@@ -88,13 +93,13 @@ services/admin/
 │  ├─ layouts/AdminLayout.vue
 │  ├─ components/          # Toast、确认弹窗、状态胶囊、空态、分页、导航图标
 │  ├─ lib/                 # 时间/模式等格式化、toast 状态
-│  └─ views/               # 登录、总览、用户、玩法、规则发布、对局、审计
+│  └─ views/               # 登录、总览、用户、玩法、规则发布、对局、审计、发码、后台账号
 └─ dist/                   # 构建产物，不入库
 ```
 
 ## 接口对照
 
-管理令牌走 `Authorization: Bearer <GF_ADMIN_TOKEN>`，与玩家 JWT 完全分离。令牌留空时服务端关闭整个后台（`503 ADMIN_DISABLED`），前端登录会直接提示。
+后台凭据与玩家 JWT 完全分离：账号会话由 `POST /api/admin/auth/login` 签发（8 小时、按角色鉴权），引导令牌走 `Authorization: Bearer <GF_ADMIN_TOKEN>`。令牌留空时服务端关闭整个后台（`503 ADMIN_DISABLED`）。
 
 | 方法 | 路径 | 前端用途 |
 | --- | --- | --- |
@@ -113,5 +118,13 @@ services/admin/
 | `POST` | `/api/admin/rulesets/{version}/promote` | 全量发布 |
 | `POST` | `/api/admin/rulesets/rollback` | 回滚上一版 |
 | `GET` | `/api/admin/audits` | 审计日志 |
+| `POST` | `/api/admin/auth/login` | 账号登录（手机号 + TOTP 动态码） |
+| `GET` | `/api/admin/accounts` | 后台账号清单 |
+| `POST` | `/api/admin/accounts` | 建号并展示一次性 TOTP 密钥 |
+| `PATCH` | `/api/admin/accounts/{id}` | 改角色 / 停启用 / 重置动态码 |
+| `DELETE` | `/api/admin/accounts/{id}` | 停用账号 |
+| `POST` | `/api/admin/invite-codes` | 发一个邀请码 |
+| `GET` | `/api/admin/invite-codes` | 已发码列表与状态核对 |
+| `GET` | `/api/admin/replays/{matchId}` | 导出 ZIP 回放包 |
 
 完整契约、错误码和没有 PG 时的降级行为见 `services/server/README.md` 的「运营后台接口」一节。

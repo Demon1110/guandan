@@ -15,6 +15,8 @@ const navItems = [
   { name: "rules", path: "/rules", title: "规则发布", hint: "注册、dry-run、灰度与回滚" },
   { name: "matches", path: "/matches", title: "对局记录", hint: "已结束场次只读视图" },
   { name: "audits", path: "/audits", title: "审计日志", hint: "后台写操作留痕" },
+  { name: "invites", path: "/invites", title: "手动发码", hint: "短信故障时的兜底入口" },
+  { name: "accounts", path: "/accounts", title: "后台账号", hint: "角色与动态码" },
 ];
 
 const title = computed(() => String(route.meta.title ?? "运营后台"));

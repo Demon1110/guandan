@@ -30,6 +30,8 @@ gf-protocol = { path = "../../crates/protocol" }
 gf-table-runtime = { path = "../../crates/table-runtime" }
 hmac = "0.12"
 sha2 = "0.10"
+# TOTP 用 RFC 6238 的标准 SHA-1 变体，验证器 App 只认这个。
+sha1 = "0.10"
 base64 = "0.22"
 rand = "0.9"
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "postgres"] }

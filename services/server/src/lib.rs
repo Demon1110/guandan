@@ -249,6 +249,14 @@ impl App {
             }
             Err(err) => eprintln!("[admin] 恢复审计失败：{err}"),
         }
+        match store.list_admin_accounts().await {
+            Ok(rows) => {
+                let count = rows.len();
+                self.admin.restore_accounts(rows);
+                eprintln!("[admin] 已恢复 {count} 个后台账号");
+            }
+            Err(err) => eprintln!("[admin] 恢复后台账号失败：{err}"),
+        }
         match (
             store.load_rule_versions().await,
             store.load_rule_deploy().await,
@@ -599,6 +607,7 @@ impl App {
             .route("/api/auth/sms", post(auth_sms))
             .route("/api/auth/register", post(auth_register))
             .route("/api/auth/login", post(auth_login))
+            .route("/api/auth/invite", post(auth_invite_login))
             .route("/api/auth/logout", post(auth_logout))
             .route("/api/auth/refresh", post(auth_refresh))
             .route("/api/profile", get(profile))
@@ -1195,6 +1204,116 @@ async fn auth_login(
         return account_disabled();
     }
     issue_persisted_session(&app, &profile, now).await
+}
+
+/// `POST /api/auth/invite`：短信通道故障时用手动发的邀请码登录/注册（§6.7）。
+///
+/// 一码一用：先占用再建档；建档失败时把码退回 `active`，避免吞掉运营刚发的码。
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct InviteLoginBody {
+    invite_code: String,
+    phone: String,
+    #[serde(default)]
+    client_version: String,
+}
+
+async fn auth_invite_login(
+    State(app): State<Arc<App>>,
+    Json(body): Json<InviteLoginBody>,
+) -> axum::response::Response {
+    if !app.cfg.accepts_version(&body.client_version) {
+        return client_too_old();
+    }
+    let Some(phone) = auth::normalize_phone(&body.phone) else {
+        return invalid_request("PHONE_INVALID");
+    };
+    let Some(phone_hash) = app.auth.phone_hash(&phone) else {
+        return invalid_request("PHONE_INVALID");
+    };
+    let phone_tail4: String = phone.chars().skip(phone.chars().count() - 4).collect();
+    let code = body.invite_code.trim().to_ascii_uppercase();
+    if code.is_empty() || code.len() > 16 {
+        return invalid_request("INVITE_CODE_UNKNOWN");
+    }
+
+    let now = now_unix_ms();
+    let outcome = match app.store().filter(|store| store.pg_enabled()) {
+        Some(store) => match store.redeem_invite_code(&code, now, &phone_hash).await {
+            Ok(outcome) => outcome,
+            Err(err) => {
+                eprintln!("[auth] 邀请码兑换失败：{err}");
+                return storage_unavailable();
+            }
+        },
+        None => app.admin.take_invite_code(&code, now, &phone_hash).await,
+    };
+    use crate::store::InviteRedeemOutcome;
+    match outcome {
+        InviteRedeemOutcome::Ok(_) => {}
+        InviteRedeemOutcome::Unknown => {
+            return invite_error(StatusCode::NOT_FOUND, "INVITE_CODE_UNKNOWN")
+        }
+        InviteRedeemOutcome::Expired { .. } => {
+            return invite_error(StatusCode::NOT_FOUND, "INVITE_CODE_EXPIRED")
+        }
+        InviteRedeemOutcome::Used { .. } => {
+            return invite_error(StatusCode::CONFLICT, "INVITE_CODE_USED")
+        }
+    }
+
+    let profile = match app.store().filter(|store| store.pg_enabled()) {
+        Some(store) => {
+            let new_player_id = app.auth.next_player_id();
+            match store
+                .find_or_create_profile(&phone_hash, &phone_tail4, now, &new_player_id)
+                .await
+            {
+                Ok(profile) => profile,
+                Err(err) => {
+                    eprintln!("[auth] 邀请码登录建档失败：{err}");
+                    release_invite(&app, &code, &phone_hash).await;
+                    return storage_unavailable();
+                }
+            }
+        }
+        None => app.auth.upsert_profile(&phone_hash, &phone_tail4, now),
+    };
+    if profile.status != "active" {
+        return account_disabled();
+    }
+    app.auth.remember_profile(profile.clone());
+
+    let audit = app
+        .admin
+        .record_audit(
+            "invite.redeem",
+            &code,
+            serde_json::json!({
+                "playerId": profile.player_id,
+                "phoneTail4": profile.phone_tail4,
+            }),
+            &format!("player:{}", profile.player_id),
+        )
+        .await;
+    crate::admin::persist_audit(&app, &audit).await;
+    issue_persisted_session(&app, &profile, now).await
+}
+
+fn invite_error(status: StatusCode, reason: &str) -> axum::response::Response {
+    use axum::response::IntoResponse as _;
+    (status, Json(serde_json::json!({"reason": reason}))).into_response()
+}
+
+async fn release_invite(app: &Arc<App>, code: &str, phone_hash: &str) {
+    match app.store().filter(|store| store.pg_enabled()) {
+        Some(store) => {
+            if let Err(err) = store.release_invite_code(code, phone_hash).await {
+                eprintln!("[auth] 邀请码回滚失败 {code}：{err}");
+            }
+        }
+        None => app.admin.release_invite_code(code, phone_hash).await,
+    }
 }
 
 /// 发会话并落 refresh；PG 写失败时把刚发的 token 全部收回，避免内存里有

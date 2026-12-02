@@ -1,10 +1,72 @@
 export type UserStatus = "active" | "disabled";
 
+export type InviteCodeStatus = "active" | "used" | "revoked";
+
+export interface InviteCode {
+  code: string;
+  createdBy: string;
+  createdAtMs: number;
+  usedBy: string | null;
+  usedAtMs: number | null;
+  expiresAtMs: number;
+  status: InviteCodeStatus;
+}
+
+export interface InviteCodePage {
+  items: InviteCode[];
+  total: number;
+  page: number;
+  pageSize: number;
+}
+
+export interface InviteCreateResult {
+  ok: boolean;
+  code: string;
+  createdAtMs: number;
+  expiresAtMs: number;
+  createdBy: string;
+}
+
 export interface AdminSession {
   ok: boolean;
   gameId: string;
   rulesetVersion: string;
   serverTimeMs: number;
+  actor: string;
+  role: AdminRole;
+  accountId: string | null;
+}
+
+export type AdminRole = "admin" | "researcher" | "readonly";
+
+export interface AdminAccount {
+  id: string;
+  phoneTail4: string;
+  displayName: string;
+  role: AdminRole;
+  status: "active" | "disabled";
+  createdBy: string;
+  createdAtMs: number;
+  lastLoginAtMs: number | null;
+}
+
+export interface AdminAccountList {
+  items: AdminAccount[];
+}
+
+export interface AdminAccountCreateResult {
+  ok: boolean;
+  account: AdminAccount;
+  totpSecret: string;
+  otpauthUrl: string;
+}
+
+export interface AdminLoginResult {
+  token: string;
+  expiresAtMs: number;
+  role: AdminRole;
+  displayName: string;
+  phoneTail4: string;
 }
 
 export interface Overview {

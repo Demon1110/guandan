@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { onMounted, ref } from "vue";
-import { ApiError, adminApi } from "../api";
+import { ApiError, adminApi, downloadAdminReplay } from "../api";
 import DataState from "../components/DataState.vue";
 import PagerBar from "../components/PagerBar.vue";
 import { endReasonLabel, formatDateTime, formatDuration, modeLabel } from "../lib/format";
@@ -19,6 +19,7 @@ const deadData = ref<DeadLetterPage | null>(null);
 const deadLoading = ref(false);
 const deadError = ref("");
 const retryingId = ref("");
+const exportingId = ref("");
 
 async function load() {
   loading.value = true;
@@ -73,6 +74,18 @@ async function retry(letter: DeadLetter) {
 
 function payloadText(letter: DeadLetter): string {
   return JSON.stringify(letter.payload, null, 2);
+}
+
+async function exportReplay(match: AdminMatch) {
+  exportingId.value = match.matchId;
+  try {
+    await downloadAdminReplay(match.matchId);
+    toast(`场次 ${match.matchId} 的回放包已开始下载。`);
+  } catch (err) {
+    toast(err instanceof ApiError ? err.message : "回放导出失败。", "error");
+  } finally {
+    exportingId.value = "";
+  }
 }
 
 function duration(match: AdminMatch): string {
@@ -136,6 +149,7 @@ onMounted(() => {
               <th>结束原因</th>
               <th>开始时间</th>
               <th>时长</th>
+              <th class="data-table__action">回放</th>
             </tr>
           </thead>
           <tbody>
@@ -154,6 +168,17 @@ onMounted(() => {
               <td data-label="结束原因">{{ endReasonLabel(match.endReason) }}</td>
               <td data-label="开始时间">{{ formatDateTime(match.startedAtMs) }}</td>
               <td data-label="时长"><span class="mono">{{ duration(match) }}</span></td>
+              <td class="data-table__action" data-label="回放">
+                <button
+                  class="btn btn--ghost btn--sm"
+                  type="button"
+                  :disabled="exportingId === match.matchId"
+                  title="导出 ZIP 回放包，导出动作会写审计"
+                  @click="exportReplay(match)"
+                >
+                  {{ exportingId === match.matchId ? "导出中…" : "导出回放" }}
+                </button>
+              </td>
             </tr>
           </tbody>
         </table>

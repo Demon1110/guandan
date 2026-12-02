@@ -646,3 +646,304 @@ async fn ruleset_dry_run_then_canary_promote_and_rollback() {
         assert!(actions.contains(&action), "缺少审计 {action}: {actions:?}");
     }
 }
+
+#[tokio::test]
+async fn invite_code_is_eight_chars_and_redeemable_once() {
+    let app = make_app(ADMIN_TOKEN);
+
+    // 发码：8 位大写字母数字，创建人进响应，写审计。
+    let (status, body) = admin(
+        &app,
+        "POST",
+        "/api/admin/invite-codes",
+        Some(json!({"note": "内测第 1 批试用"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let code = body["code"].as_str().expect("邀请码").to_owned();
+    assert_eq!(code.chars().count(), 8, "邀请码应为 8 位：{code}");
+    assert!(code
+        .chars()
+        .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit()));
+    assert_eq!(body["createdBy"], "admin");
+    let expires = body["expiresAtMs"].as_u64().expect("有效期");
+    assert!(expires > body["createdAtMs"].as_u64().expect("创建时间"));
+
+    // 列表能看到这一张，且状态为 active。
+    let (status, list) = admin(
+        &app,
+        "GET",
+        "/api/admin/invite-codes?status=active&page=1&pageSize=10",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(list["total"], 1);
+    assert_eq!(list["items"][0]["code"], code);
+
+    // 兑换不依赖短信：码本身就是凭证。
+    let (status, session) = call(
+        &app,
+        "POST",
+        "/api/auth/invite",
+        None,
+        Some(json!({
+            "inviteCode": code,
+            "phone": PHONE_A,
+            "clientVersion": "0.1.0",
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{session}");
+    assert!(
+        session["token"]
+            .as_str()
+            .expect("access token")
+            .split('.')
+            .count()
+            == 3
+    );
+
+    // 一码一用：换手机号也不能复用。
+    let (status, body) = call(
+        &app,
+        "POST",
+        "/api/auth/invite",
+        None,
+        Some(json!({
+            "inviteCode": code,
+            "phone": PHONE_B,
+            "clientVersion": "0.1.0",
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(body["reason"], "INVITE_CODE_USED");
+
+    // 未知码直接 404，不建账号。
+    let (status, body) = call(
+        &app,
+        "POST",
+        "/api/auth/invite",
+        None,
+        Some(json!({
+            "inviteCode": "ZZZZZZZZ",
+            "phone": PHONE_B,
+            "clientVersion": "0.1.0",
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(body["reason"], "INVITE_CODE_UNKNOWN");
+
+    // 发码与兑换各留一条审计。
+    let (status, audits) = admin(&app, "GET", "/api/admin/audits", None).await;
+    assert_eq!(status, StatusCode::OK);
+    let actions: Vec<&str> = audits["items"]
+        .as_array()
+        .expect("审计列表")
+        .iter()
+        .filter_map(|item| item["action"].as_str())
+        .collect();
+    assert!(
+        actions.contains(&"invite.create"),
+        "缺少发码审计：{actions:?}"
+    );
+    assert!(
+        actions.contains(&"invite.redeem"),
+        "缺少兑换审计：{actions:?}"
+    );
+}
+
+#[tokio::test]
+async fn admin_replay_export_requires_token_and_a_finished_room() {
+    let app = make_app(ADMIN_TOKEN);
+    let (status, _) = call(&app, "GET", "/api/admin/replays/m-none", None, None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "后台导出必须先过令牌");
+
+    let (status, body) = admin(&app, "GET", "/api/admin/replays/m-none", None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(body["reason"], "REPLAY_NOT_FOUND");
+
+    app.create_room("m-unfinished").await.expect("建房");
+    let (status, body) = admin(&app, "GET", "/api/admin/replays/m-unfinished", None).await;
+    assert_eq!(status, StatusCode::CONFLICT, "未结束的局不能导出");
+    assert_eq!(body["reason"], "REPLAY_NOT_FINISHED");
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("系统时间")
+        .as_millis() as u64
+}
+
+/// 建一个后台账号并返回 (id, totpSecret)。
+async fn create_account(app: &Arc<App>, phone: &str, name: &str, role: &str) -> (String, String) {
+    let (status, body) = admin(
+        app,
+        "POST",
+        "/api/admin/accounts",
+        Some(json!({"phone": phone, "displayName": name, "role": role})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "建号失败：{body}");
+    (
+        body["account"]["id"].as_str().expect("账号 id").to_owned(),
+        body["totpSecret"].as_str().expect("TOTP secret").to_owned(),
+    )
+}
+
+async fn account_login(app: &Arc<App>, phone: &str, secret: &str) -> (StatusCode, Value) {
+    let code = gf_server::admin::totp_code(secret, now_ms()).expect("TOTP 码");
+    call(
+        app,
+        "POST",
+        "/api/admin/auth/login",
+        None,
+        Some(json!({"phone": phone, "code": code})),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn admin_account_roles_are_enforced_and_last_admin_is_protected() {
+    let app = make_app(ADMIN_TOKEN);
+
+    // 建号即返回一次性 secret；手机号重复要 409。
+    let (researcher_id, researcher_secret) =
+        create_account(&app, PHONE_A, "研发小张", "researcher").await;
+    let (readonly_id, readonly_secret) =
+        create_account(&app, PHONE_B, "外部审计", "readonly").await;
+    let (admin_account_id, admin_secret) =
+        create_account(&app, "13700137000", "产品负责人", "admin").await;
+    let (status, body) = admin(
+        &app,
+        "POST",
+        "/api/admin/accounts",
+        Some(json!({"phone": PHONE_A, "displayName": "重复号", "role": "readonly"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(body["reason"], "ACCOUNT_PHONE_EXISTS");
+
+    // 动态码错误：401，且不给「账号存不存在」的区分。
+    let (status, body) = call(
+        &app,
+        "POST",
+        "/api/admin/auth/login",
+        None,
+        Some(json!({"phone": PHONE_A, "code": "000000"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(body["reason"], "ADMIN_TOTP_INVALID");
+
+    // 研发登录：能看用户，不能发码、不能处置玩家。
+    let (status, session) = account_login(&app, PHONE_A, &researcher_secret).await;
+    assert_eq!(status, StatusCode::OK, "{session}");
+    let token = session["token"].as_str().expect("会话 token").to_owned();
+    let (status, me) = call(&app, "GET", "/api/admin/session", Some(&token), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(me["role"], "researcher");
+    assert_eq!(me["actor"], "研发小张");
+
+    let (status, _) = call(
+        &app,
+        "GET",
+        "/api/admin/users?page=1&pageSize=10",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "研发可以看账号列表");
+
+    let (status, body) = call(
+        &app,
+        "POST",
+        "/api/admin/invite-codes",
+        Some(&token),
+        Some(json!({"note": ""})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(body["reason"], "ADMIN_FORBIDDEN");
+
+    let (status, _) = call(
+        &app,
+        "POST",
+        "/api/admin/dead-letters/x/retry",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "研发不能补写死信");
+
+    // 研发可以导出回放（§8.1：管理员 + 研发）。
+    let (status, _) = call(&app, "GET", "/api/admin/replays/m-none", Some(&token), None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "权限通过后才轮到找不到场次");
+
+    // 只读：能看，不能导出回放。
+    let (status, session) = account_login(&app, PHONE_B, &readonly_secret).await;
+    assert_eq!(status, StatusCode::OK);
+    let readonly_token = session["token"].as_str().expect("只读 token").to_owned();
+    let (status, _) = call(
+        &app,
+        "GET",
+        "/api/admin/replays/m-none",
+        Some(&readonly_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // 停用研发：旧会话立即失效。
+    let (status, _) = admin(
+        &app,
+        "DELETE",
+        &format!("/api/admin/accounts/{researcher_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, body) = call(&app, "GET", "/api/admin/session", Some(&token), None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(body["reason"], "ADMIN_ACCOUNT_DISABLED");
+
+    // 只剩一个管理员时，不允许再停用/降级它。
+    let (status, body) = admin(&app, "DELETE", "/api/admin/accounts/x", None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "不存在的账号走 404");
+    assert_eq!(body["reason"], "ACCOUNT_NOT_FOUND");
+
+    let (status, body) = admin(
+        &app,
+        "DELETE",
+        &format!("/api/admin/accounts/{admin_account_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(body["reason"], "LAST_ADMIN_PROTECTED");
+
+    // 只读账号停用后也不影响审计里的账号动作。
+    let (status, _) = admin(
+        &app,
+        "DELETE",
+        &format!("/api/admin/accounts/{readonly_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let _ = (admin_secret, admin_account_id);
+    let (status, audits) = admin(&app, "GET", "/api/admin/audits", None).await;
+    assert_eq!(status, StatusCode::OK);
+    let actions: Vec<&str> = audits["items"]
+        .as_array()
+        .expect("审计列表")
+        .iter()
+        .filter_map(|item| item["action"].as_str())
+        .collect();
+    for action in ["account.create", "account.login", "account.disable"] {
+        assert!(actions.contains(&action), "缺少审计 {action}: {actions:?}");
+    }
+}
