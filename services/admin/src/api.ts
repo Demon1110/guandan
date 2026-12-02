@@ -1,7 +1,9 @@
 import type {
+    AdjustRatingResult,
     AdminSession,
     AdminUser,
     AuditEntry,
+    DeadLetterPage,
     DryRunJob,
     GameSetting,
     MatchPage,
@@ -170,11 +172,48 @@ export const adminApi = {
     return request<UserPage>("/admin/users", { query: params });
   },
 
-  updateUser(playerId: string, status: UserStatus): Promise<{ ok: boolean; user: AdminUser }> {
+  updateUser(
+    playerId: string,
+    patch: { status?: UserStatus; kick?: boolean; reason?: string },
+  ): Promise<{ ok: boolean; user: AdminUser; kicked: boolean; kickEpoch: number | null }> {
     return request(`/admin/users/${encodeURIComponent(playerId)}`, {
       method: "PATCH",
-      body: { status },
+      body: patch,
     });
+  },
+
+  adjustUserRating(
+    playerId: string,
+    delta: number,
+    reason: string,
+  ): Promise<AdjustRatingResult> {
+    return request(`/admin/users/${encodeURIComponent(playerId)}/rating`, {
+      method: "POST",
+      body: { delta, reason },
+    });
+  },
+
+  deadLetters(params: {
+    includeResolved: boolean;
+    page: number;
+    pageSize: number;
+  }): Promise<DeadLetterPage> {
+    return request<DeadLetterPage>("/admin/dead-letters", {
+      query: {
+        includeResolved: params.includeResolved ? "true" : "false",
+        page: params.page,
+        pageSize: params.pageSize,
+      },
+    });
+  },
+
+  retryDeadLetter(
+    settlementId: string,
+  ): Promise<{ ok: boolean; settlementId: string; roundNo: number; resolvedAtMs: number }> {
+    return request(
+      `/admin/dead-letters/${encodeURIComponent(settlementId)}/retry`,
+      { method: "POST" },
+    );
   },
 
   games(): Promise<{ items: GameSetting[] }> {

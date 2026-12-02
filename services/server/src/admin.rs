@@ -28,7 +28,7 @@ use tokio::sync::{Mutex, RwLock};
 
 use crate::auth::Profile;
 use crate::lobby::Mode;
-use crate::store::{RuleDeployRow, RuleVersionRow};
+use crate::store::{DeadLetterRetryOutcome, RuleDeployRow, RuleVersionRow};
 use crate::{now_unix_ms, App};
 
 /// 玩法配置默认值（掼蛋 v1 只有这一款，game_id 固定）。
@@ -449,6 +449,15 @@ pub fn router() -> Router<std::sync::Arc<App>> {
         .route("/api/admin/overview", get(overview))
         .route("/api/admin/users", get(users))
         .route("/api/admin/users/{player_id}", patch(update_user))
+        .route(
+            "/api/admin/users/{player_id}/rating",
+            post(adjust_user_rating),
+        )
+        .route("/api/admin/dead-letters", get(dead_letters))
+        .route(
+            "/api/admin/dead-letters/{settlement_id}/retry",
+            post(retry_dead_letter),
+        )
         .route("/api/admin/rooms", get(rooms))
         .route("/api/admin/games", get(games))
         .route("/api/admin/games/{game_id}", put(update_game))
@@ -787,7 +796,12 @@ async fn users(
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct UserPatch {
-    status: String,
+    /// 省略表示只踢下线，不改启停状态。
+    status: Option<String>,
+    #[serde(default)]
+    kick: bool,
+    #[serde(default)]
+    reason: String,
 }
 
 async fn update_user(
@@ -799,8 +813,17 @@ async fn update_user(
     if let Err(resp) = check_admin(&app, &headers) {
         return *resp;
     }
-    if !matches!(body.status.as_str(), "active" | "disabled") {
-        return bad_request("USER_STATUS_INVALID");
+    if let Some(status) = body.status.as_deref() {
+        if !matches!(status, "active" | "disabled") {
+            return bad_request("USER_STATUS_INVALID");
+        }
+    }
+    if body.status.is_none() && !body.kick {
+        return bad_request("USER_PATCH_EMPTY");
+    }
+    let reason = body.reason.trim();
+    if reason.chars().count() > 120 {
+        return bad_request("USER_REASON_TOO_LONG");
     }
     let before = match app.store().filter(|store| store.pg_enabled()) {
         Some(store) => match store.find_profile_by_player_id(&player_id).await {
@@ -817,37 +840,273 @@ async fn update_user(
         },
     };
 
-    if let Some(store) = app.store().filter(|store| store.pg_enabled()) {
-        match store.update_profile_status(&player_id, &body.status).await {
-            Ok(true) => {}
-            Ok(false) => return not_found("USER_NOT_FOUND"),
-            Err(err) => {
-                eprintln!("[admin] 更新用户状态失败：{err}");
-                return storage_unavailable();
+    let from_status = before.status.clone();
+    let target_status = body.status.clone().unwrap_or_else(|| from_status.clone());
+    let status_changed = target_status != from_status;
+
+    if status_changed {
+        if let Some(store) = app.store().filter(|store| store.pg_enabled()) {
+            match store
+                .update_profile_status(&player_id, &target_status)
+                .await
+            {
+                Ok(true) => {}
+                Ok(false) => return not_found("USER_NOT_FOUND"),
+                Err(err) => {
+                    eprintln!("[admin] 更新用户状态失败：{err}");
+                    return storage_unavailable();
+                }
             }
         }
+        if !app.auth.set_profile_status(&player_id, &target_status) {
+            // PG 里有、内存缓存没有：补一条档案，避免管理端看到的状态与实际不一致。
+            let mut profile = before.clone();
+            profile.status = target_status.clone();
+            app.auth.remember_profile(profile);
+        }
     }
-    if !app.auth.set_profile_status(&player_id, &body.status) {
-        // PG 里有、内存缓存没有：补一条档案，避免管理端看到的状态与实际不一致。
-        let mut profile = before.clone();
-        profile.status = body.status.clone();
-        app.auth.remember_profile(profile);
+
+    let should_kick = body.kick || target_status == "disabled";
+    if !status_changed && !should_kick {
+        return bad_request("USER_PATCH_NOOP");
+    }
+    if should_kick {
+        app.kick_player(&player_id).await;
     }
 
     let mut after = before;
-    let from_status = after.status.clone();
-    after.status = body.status.clone();
+    after.status = target_status;
+    let actor = actor_from_headers(&headers);
+    let audit = if status_changed {
+        app.admin
+            .record_audit(
+                "user.status",
+                &player_id,
+                json!({
+                    "from": from_status,
+                    "to": after.status,
+                    "kicked": should_kick,
+                    "reason": reason,
+                }),
+                &actor,
+            )
+            .await
+    } else {
+        app.admin
+            .record_audit(
+                "user.kick",
+                &player_id,
+                json!({"reason": reason, "status": after.status}),
+                &actor,
+            )
+            .await
+    };
+    persist_audit(&app, &audit).await;
+    Json(json!({
+        "ok": true,
+        "user": UserView::from(&after),
+        "kicked": should_kick,
+        "kickEpoch": if should_kick { Some(app.kick_seq.load(Ordering::Relaxed)) } else { None },
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AdjustRatingRequest {
+    delta: i32,
+    #[serde(default)]
+    game_id: Option<String>,
+    reason: String,
+}
+
+/// 人工改分：只调 rating，不补场次；必须带理由，便于审计回溯。
+async fn adjust_user_rating(
+    State(app): State<std::sync::Arc<App>>,
+    headers: HeaderMap,
+    Path(player_id): Path<String>,
+    Json(body): Json<AdjustRatingRequest>,
+) -> Response {
+    if let Err(resp) = check_admin(&app, &headers) {
+        return *resp;
+    }
+    if body.delta == 0 || body.delta.unsigned_abs() > 1000 {
+        return bad_request("USER_RATING_DELTA_INVALID");
+    }
+    let reason = body.reason.trim();
+    if !(2..=120).contains(&reason.chars().count()) {
+        return bad_request("USER_REASON_INVALID");
+    }
+    let game_id = body
+        .game_id
+        .as_deref()
+        .unwrap_or(DEFAULT_GAME_ID)
+        .trim()
+        .to_owned();
+    if game_id.is_empty()
+        || game_id.len() > 32
+        || !game_id
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-'))
+    {
+        return bad_request("GAME_ID_INVALID");
+    }
+    let Some(store) = app.store().filter(|store| store.pg_enabled()) else {
+        return storage_unavailable();
+    };
+    match store.find_profile_by_player_id(&player_id).await {
+        Ok(Some(_)) => {}
+        Ok(None) => return not_found("USER_NOT_FOUND"),
+        Err(err) => {
+            eprintln!("[admin] 改分前读取用户失败：{err}");
+            return storage_unavailable();
+        }
+    }
+    let outcome = match store
+        .adjust_player_rating(&player_id, &game_id, body.delta, now_unix_ms())
+        .await
+    {
+        Ok(Some(outcome)) => outcome,
+        Ok(None) => return storage_unavailable(),
+        Err(err) => {
+            eprintln!("[admin] 人工改分失败：{err}");
+            return storage_unavailable();
+        }
+    };
+    let (before, after) = outcome;
     let audit = app
         .admin
         .record_audit(
-            "user.status",
+            "user.rating",
             &player_id,
-            json!({"from": from_status, "to": body.status}),
+            json!({
+                "gameId": game_id,
+                "delta": body.delta,
+                "before": before,
+                "after": after,
+                "reason": reason,
+            }),
             &actor_from_headers(&headers),
         )
         .await;
     persist_audit(&app, &audit).await;
-    Json(json!({"ok": true, "user": UserView::from(&after)})).into_response()
+    Json(json!({
+        "ok": true,
+        "playerId": player_id,
+        "gameId": game_id,
+        "previousRating": before,
+        "rating": after,
+        "delta": body.delta,
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DeadLetterQuery {
+    #[serde(default)]
+    include_resolved: bool,
+    page: Option<u32>,
+    page_size: Option<u32>,
+}
+
+async fn dead_letters(
+    State(app): State<std::sync::Arc<App>>,
+    headers: HeaderMap,
+    Query(query): Query<DeadLetterQuery>,
+) -> Response {
+    if let Err(resp) = check_admin(&app, &headers) {
+        return *resp;
+    }
+    let Some(store) = app.store().filter(|store| store.pg_enabled()) else {
+        return storage_unavailable();
+    };
+    let page = query.page.unwrap_or(1).max(1);
+    let page_size = query.page_size.unwrap_or(20).clamp(1, 100);
+    let offset = i64::from(page - 1) * i64::from(page_size);
+    match store
+        .admin_list_dead_letters(query.include_resolved, i64::from(page_size), offset)
+        .await
+    {
+        Ok((items, total)) => Json(json!({
+            "items": items.into_iter().map(|row| json!({
+                "settlementId": row.settlement_id,
+                "matchId": row.match_id,
+                "roundNo": row.round_no,
+                "retries": row.retries,
+                "failedAtMs": row.failed_at_ms,
+                "resolvedAtMs": row.resolved_at_ms,
+                "payload": row.payload,
+            })).collect::<Vec<_>>(),
+            "total": total,
+            "page": page,
+            "pageSize": page_size,
+        }))
+        .into_response(),
+        Err(err) => {
+            eprintln!("[admin] 读取结算死信失败：{err}");
+            storage_unavailable()
+        }
+    }
+}
+
+async fn retry_dead_letter(
+    State(app): State<std::sync::Arc<App>>,
+    headers: HeaderMap,
+    Path(settlement_id): Path<String>,
+) -> Response {
+    if let Err(resp) = check_admin(&app, &headers) {
+        return *resp;
+    }
+    let Some(store) = app.store().filter(|store| store.pg_enabled()) else {
+        return storage_unavailable();
+    };
+    let now = now_unix_ms();
+    match store.retry_dead_letter(&settlement_id, now).await {
+        Ok(DeadLetterRetryOutcome::Retried { round_no }) => {
+            let audit = app
+                .admin
+                .record_audit(
+                    "dead_letter.retry",
+                    &settlement_id,
+                    json!({"roundNo": round_no, "resolvedAtMs": now}),
+                    &actor_from_headers(&headers),
+                )
+                .await;
+            persist_audit(&app, &audit).await;
+            Json(json!({
+                "ok": true,
+                "settlementId": settlement_id,
+                "roundNo": round_no,
+                "resolvedAtMs": now,
+            }))
+            .into_response()
+        }
+        Ok(DeadLetterRetryOutcome::AlreadyResolved) => (
+            StatusCode::CONFLICT,
+            Json(json!({"reason": "DEAD_LETTER_ALREADY_RESOLVED"})),
+        )
+            .into_response(),
+        Ok(DeadLetterRetryOutcome::NotFound) => not_found("DEAD_LETTER_NOT_FOUND"),
+        Err(err) => {
+            eprintln!("[admin] 死信重试失败 {settlement_id}：{err}");
+            let audit = app
+                .admin
+                .record_audit(
+                    "dead_letter.retry_failed",
+                    &settlement_id,
+                    json!({"error": err.to_string()}),
+                    &actor_from_headers(&headers),
+                )
+                .await;
+            persist_audit(&app, &audit).await;
+            (
+                StatusCode::CONFLICT,
+                Json(json!({"reason": "DEAD_LETTER_RETRY_FAILED"})),
+            )
+                .into_response()
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -873,7 +1132,8 @@ async fn games(
     {
         return Json(json!({"items": []})).into_response();
     }
-    Json(json!({"items": [game_view(&setting, &active_ruleset_version(&app).await)]})).into_response()
+    Json(json!({"items": [game_view(&setting, &active_ruleset_version(&app).await)]}))
+        .into_response()
 }
 
 fn game_view(setting: &GameSetting, ruleset_version: &str) -> Value {
@@ -1194,10 +1454,7 @@ async fn start_dry_run(
         // L1–L4 含 200 局随机对局，必须离开异步工作线程，否则会拖住其他 HTTP 请求。
         let outcome = tokio::task::spawn_blocking(move || {
             let parsed = from_yaml(&yaml).map_err(|err| format!("{err:?}"))?;
-            let validation = validate(
-                &parsed,
-                &[Level::L1, Level::L2, Level::L3, Level::L4],
-            );
+            let validation = validate(&parsed, &[Level::L1, Level::L2, Level::L3, Level::L4]);
             Ok::<Value, String>(validation_report(&validation))
         })
         .await;
@@ -1218,11 +1475,7 @@ async fn start_dry_run(
         }
     });
 
-    (
-        StatusCode::ACCEPTED,
-        Json(json!({"ok": true, "job": job})),
-    )
-        .into_response()
+    (StatusCode::ACCEPTED, Json(json!({"ok": true, "job": job}))).into_response()
 }
 
 async fn complete_dry_run(
@@ -1450,10 +1703,7 @@ async fn promote_ruleset(
     Json(json!({"ok": true, "rule": updated, "deploy": deploy})).into_response()
 }
 
-async fn rollback_ruleset(
-    State(app): State<std::sync::Arc<App>>,
-    headers: HeaderMap,
-) -> Response {
+async fn rollback_ruleset(State(app): State<std::sync::Arc<App>>, headers: HeaderMap) -> Response {
     if let Err(resp) = check_admin(&app, &headers) {
         return *resp;
     }
@@ -1468,11 +1718,7 @@ async fn rollback_ruleset(
     let target = deploy.previous_full.clone();
     let now = now_unix_ms();
 
-    if let Some(retired) = app
-        .admin
-        .set_rule_status(&current, "retired", 0, now)
-        .await
-    {
+    if let Some(retired) = app.admin.set_rule_status(&current, "retired", 0, now).await {
         if persist_rule(&app, &retired).await.is_err() {
             return storage_unavailable();
         }
@@ -1503,7 +1749,9 @@ async fn rollback_ruleset(
         .admin
         .record_audit(
             "ruleset.rollback",
-            target.as_deref().unwrap_or(gf_table_runtime::DEFAULT_RULESET_VERSION),
+            target
+                .as_deref()
+                .unwrap_or(gf_table_runtime::DEFAULT_RULESET_VERSION),
             json!({"from": current, "to": target}),
             &actor_from_headers(&headers),
         )
@@ -1574,9 +1822,12 @@ async fn persist_rule(app: &App, rule: &RuleVersion) -> Result<(), ()> {
     let Some(store) = app.store().filter(|store| store.pg_enabled()) else {
         return Ok(());
     };
-    store.upsert_rule_version(&rule_row(rule)).await.map_err(|err| {
-        eprintln!("[admin] 规则注册表落库失败：{err}");
-    })
+    store
+        .upsert_rule_version(&rule_row(rule))
+        .await
+        .map_err(|err| {
+            eprintln!("[admin] 规则注册表落库失败：{err}");
+        })
 }
 
 async fn persist_deploy(app: &App, deploy: &RuleDeploy) -> Result<(), ()> {

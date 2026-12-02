@@ -158,6 +158,7 @@ async fn admin_users_can_be_disabled_and_reenabled() {
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["user"]["status"], "disabled");
+    assert_eq!(body["kicked"], true);
 
     // 禁用后旧 access 立刻失效。
     let (status, _) = call(&app, "GET", "/api/profile", Some(&token_a), None).await;
@@ -179,6 +180,73 @@ async fn admin_users_can_be_disabled_and_reenabled() {
     let (status, body) = admin(&app, "GET", "/api/admin/audits", None).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["items"].as_array().expect("items").len(), 2);
+}
+
+#[tokio::test]
+async fn admin_can_kick_without_changing_status() {
+    let app = make_app(ADMIN_TOKEN);
+    request_sms(&app, PHONE_A).await;
+    let (_, login_body) = login(&app, PHONE_A).await;
+    let player_id = login_body["playerId"]
+        .as_str()
+        .expect("playerId")
+        .to_owned();
+
+    let (status, body) = admin(
+        &app,
+        "PATCH",
+        &format!("/api/admin/users/{player_id}"),
+        Some(json!({"kick": true, "reason": "测试踢下线"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["user"]["status"], "active");
+    assert_eq!(body["kicked"], true);
+    assert!(body["kickEpoch"].as_u64().is_some());
+
+    let (status, body) = admin(&app, "GET", "/api/admin/audits", None).await;
+    assert_eq!(status, StatusCode::OK);
+    let item = body["items"]
+        .as_array()
+        .expect("items")
+        .first()
+        .expect("审计");
+    assert_eq!(item["action"], "user.kick");
+}
+
+#[tokio::test]
+async fn admin_rating_and_dead_letters_need_postgres() {
+    let app = make_app(ADMIN_TOKEN);
+    request_sms(&app, PHONE_A).await;
+    let (_, login_body) = login(&app, PHONE_A).await;
+    let player_id = login_body["playerId"]
+        .as_str()
+        .expect("playerId")
+        .to_owned();
+
+    let (status, body) = admin(
+        &app,
+        "POST",
+        &format!("/api/admin/users/{player_id}/rating"),
+        Some(json!({"delta": 0, "reason": "测试"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["reason"], "USER_RATING_DELTA_INVALID");
+
+    let (status, body) = admin(
+        &app,
+        "POST",
+        &format!("/api/admin/users/{player_id}/rating"),
+        Some(json!({"delta": 30, "reason": "测试补偿"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(body["reason"], "STORAGE_UNAVAILABLE");
+
+    let (status, body) = admin(&app, "GET", "/api/admin/dead-letters", None).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(body["reason"], "STORAGE_UNAVAILABLE");
 }
 
 #[tokio::test]
@@ -410,7 +478,9 @@ async fn ruleset_registry_gates_canary_and_blocks_bad_yaml() {
     .await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
     assert_eq!(body["reason"], "RULE_VALIDATION_FAILED");
-    assert!(body["validation"]["findings"].as_array().is_some_and(|v| !v.is_empty()));
+    assert!(body["validation"]["findings"]
+        .as_array()
+        .is_some_and(|v| !v.is_empty()));
 
     // 经典规则集通过 L1/L2 注册，但还不能灰度。
     let (status, body) = admin(
@@ -479,7 +549,10 @@ async fn ruleset_dry_run_then_canary_promote_and_rollback() {
     )
     .await;
     assert_eq!(status, StatusCode::ACCEPTED, "{body}");
-    let job_id = body["job"]["jobId"].as_str().expect("缺少 jobId").to_owned();
+    let job_id = body["job"]["jobId"]
+        .as_str()
+        .expect("缺少 jobId")
+        .to_owned();
     assert_eq!(body["job"]["status"], "running");
 
     let mut job = body["job"].clone();
@@ -547,10 +620,7 @@ async fn ruleset_dry_run_then_canary_promote_and_rollback() {
         .create_room("ruleset-room-rolled-back")
         .await
         .expect("回滚后建房失败");
-    assert_eq!(
-        room.locked_ruleset_version(),
-        "guandan-classic-1.0.0"
-    );
+    assert_eq!(room.locked_ruleset_version(), "guandan-classic-1.0.0");
 
     // 回滚后没有第二层可回。
     let (status, body) = admin(&app, "POST", "/api/admin/rulesets/rollback", None).await;
@@ -576,4 +646,3 @@ async fn ruleset_dry_run_then_canary_promote_and_rollback() {
         assert!(actions.contains(&action), "缺少审计 {action}: {actions:?}");
     }
 }
-

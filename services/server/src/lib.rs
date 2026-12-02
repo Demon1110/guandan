@@ -79,6 +79,11 @@ pub struct App {
     room_seq: AtomicU64,
     /// 匹配入队频控：key = 玩家 ID 或来源 IP，value = 上次入队 ms。
     queue_guard: Mutex<HashMap<String, u64>>,
+    /// 踢下线信号：每次踢人递增，会话只比较自己 baseline 之后的新序号。
+    kick_seq: AtomicU64,
+    kick_tx: tokio::sync::watch::Sender<u64>,
+    /// 玩家最近一次被踢的序号；watch 只负责唤醒，具体是否命中在这里查。
+    kick_marks: Mutex<HashMap<String, u64>>,
     started_at: Instant,
 }
 
@@ -122,6 +127,7 @@ impl App {
             sms::build_sender(&cfg.sms),
         );
         let (storage_tx, storage_rx) = mpsc::unbounded_channel();
+        let (kick_tx, _) = tokio::sync::watch::channel(0u64);
         Arc::new(Self {
             cfg,
             rooms: RwLock::new(HashMap::new()),
@@ -133,6 +139,9 @@ impl App {
             storage_rx: Mutex::new(Some(storage_rx)),
             room_seq: AtomicU64::new(1),
             queue_guard: Mutex::new(HashMap::new()),
+            kick_seq: AtomicU64::new(0),
+            kick_tx,
+            kick_marks: Mutex::new(HashMap::new()),
             started_at: Instant::now(),
         })
     }
@@ -240,12 +249,14 @@ impl App {
             }
             Err(err) => eprintln!("[admin] 恢复审计失败：{err}"),
         }
-        match (store.load_rule_versions().await, store.load_rule_deploy().await) {
+        match (
+            store.load_rule_versions().await,
+            store.load_rule_deploy().await,
+        ) {
             (Ok(rows), Ok(deploy)) => {
                 let rules: Vec<crate::admin::RuleVersion> =
                     rows.into_iter().map(Into::into).collect();
-                let deploy: crate::admin::RuleDeploy =
-                    deploy.map(Into::into).unwrap_or_default();
+                let deploy: crate::admin::RuleDeploy = deploy.map(Into::into).unwrap_or_default();
                 let full = deploy
                     .full_version
                     .clone()
@@ -638,6 +649,20 @@ impl App {
     /// 登出：撤销当前 access token（签名/过期校验通过才收）。
     pub fn revoke_access_token(&self, token: &str) -> bool {
         self.auth.revoke_access(token, now_unix_ms())
+    }
+
+    /// 把某个玩家的所有在线 WS 会话踢下线。
+    ///
+    /// 只负责唤醒会话；封禁场景还要先把档案置为 `disabled`，否则同一条
+    /// access token 仍能重新连上来。返回本次踢人序号，0 表示没有递增（不会发生）。
+    pub async fn kick_player(&self, player_id: &str) -> u64 {
+        let seq = self.kick_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        self.kick_marks
+            .lock()
+            .await
+            .insert(player_id.to_owned(), seq);
+        let _ = self.kick_tx.send(seq);
+        seq
     }
 }
 
@@ -1755,6 +1780,9 @@ async fn session(app: Arc<App>, socket: WebSocket, owner: Option<String>) {
     let idle = std::time::Duration::from_millis(app.cfg.heartbeat_timeout_ms);
     let mut window = Instant::now();
     let mut msg_count = 0u32;
+    // 只把连接建立之后新发生的踢人当回事；历史标记不能让新连接秒断。
+    let mut kick_rx = app.kick_tx.subscribe();
+    let mut kick_epoch = *kick_rx.borrow();
 
     loop {
         if window.elapsed() >= std::time::Duration::from_secs(1) {
@@ -1766,7 +1794,29 @@ async fn session(app: Arc<App>, socket: WebSocket, owner: Option<String>) {
             // 单连接消息洪水：直接断开，保护房间主循环。
             break;
         }
-        let next = tokio::time::timeout(idle, stream.next()).await;
+        let next = tokio::select! {
+            changed = kick_rx.changed() => {
+                if changed.is_err() {
+                    break;
+                }
+                let epoch = *kick_rx.borrow();
+                if let Some(player_id) = owner.as_deref() {
+                    let marked = app
+                        .kick_marks
+                        .lock()
+                        .await
+                        .get(player_id)
+                        .copied()
+                        .unwrap_or(0);
+                    if marked > kick_epoch {
+                        break;
+                    }
+                }
+                kick_epoch = epoch;
+                continue;
+            }
+            next = tokio::time::timeout(idle, stream.next()) => next,
+        };
         let msg = match next {
             Ok(Some(Ok(msg))) => msg,
             // 心跳超时 / 对端关闭 / 传输错误：都按断线处理。

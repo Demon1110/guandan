@@ -66,7 +66,7 @@ cargo clippy -p gf-server --all-targets -- -D warnings
 | `src/events.rs` | 前后状态差分 → §5.9 下行帧（`RoomDelta` / `SettleResult` / `RoomSnapshot`） | 事件语义的新增裁定 |
 | `src/lobby.rs` | 房间码、票号、匹配队列（内存态） | 房间托管、规则 |
 | `src/auth.rs` | 手机号规范化/哈希、验证码、access/refresh token、玩家档案（内存态） | 短信通道报备、PG 落库 |
-| `src/store.rs` | PG 连接与建表、副局/场次/账号落库、Redis 快照/动作流/队列镜像（全部可缺席） | 规则判定、重试与死信（M3） |
+| `src/store.rs` | PG 连接与建表、副局/场次/账号落库、规则注册、人工改分、结算死信重试、Redis 快照/动作流/队列镜像（全部可缺席） | 规则判定 |
 | `src/config.rs` | 配置文件 + 环境变量、`minClientVersion` 比较 | 规则集加载（由 room 锁定） |
 | `src/sms.rs` | 短信发送器：日志通道 / 云片真实通道（独立线程消费队列） | 验证码生成与限流（在 `auth.rs`） |
 
@@ -162,7 +162,10 @@ cargo clippy -p gf-server --all-targets -- -D warnings
 | `GET` | `/api/admin/session` | 校验令牌，回 `gameId` / `rulesetVersion` / 服务器时间 |
 | `GET` | `/api/admin/overview` | 账号、对局、房间、存储开关与运行时长 |
 | `GET` | `/api/admin/users` | `keyword`（玩家 ID / 昵称 / 尾号）+ `status`（`active` / `disabled`）+ `page` / `pageSize` |
-| `PATCH` | `/api/admin/users/{playerId}` | `{status}`；禁用后旧 access 立即失效，无法再登录/刷新 |
+| `PATCH` | `/api/admin/users/{playerId}` | `{status?}` / `{kick?, reason?}`；禁用会自动断开该玩家所有在线 WS，旧 access 立即失效；仅 `kick` 不改状态 |
+| `POST` | `/api/admin/users/{playerId}/rating` | `{delta, reason, gameId?}`；只调排位积分，不增加场次/胜场，必须带 2–120 字理由 |
+| `GET` | `/api/admin/dead-letters` | `includeResolved` + `page` / `pageSize`；未解决结算死信及原始 payload |
+| `POST` | `/api/admin/dead-letters/{settlementId}/retry` | 从 payload 重建 `RoundRow` 补写；成功后 `resolved_at`，重复调用返回 409 |
 | `GET` | `/api/admin/rooms` | 在册房间巡检：模式、相位、局号、`stateHash`、入座/在线人数与逐座位 `playerId`；`page` / `pageSize` |
 | `GET` | `/api/admin/games` | 玩法配置（含只读的规则集版本、座位数） |
 | `PUT` | `/api/admin/games/guandan` | `{displayName, enabled, modes, nextDealMs}`；即时作用到建房与匹配 |
@@ -196,7 +199,12 @@ cargo clippy -p gf-server --all-targets -- -D warnings
 - 注册表与发布态写 `ruleset_registry` / `ruleset_deploy`；没有 PG 时只在内存生效，重启丢失。
 
 没有 PG 时：用户列表/启停走 `Auth` 内存档案，玩法配置走 `AdminState` 默认值（改动不落盘，
-重启丢失），对局列表为空。审计先写 PG，失败只记日志，不阻断已经生效的管理动作。
+重启丢失），对局列表为空；人工改分与结算死信接口返回 `503 STORAGE_UNAVAILABLE`。
+审计先写 PG，失败只记日志，不阻断已经生效的管理动作。
+
+封禁/踢人：`PATCH` 置 `disabled` 或显式 `kick` 时，`App` 递增全局踢人序号并广播；
+每个 WS 会话持有自己的基线序号，只比较连接建立后的新标记，命中即退出读循环并断开。
+这样既能断开当前连接，又不会让之后重新登录的新连接被历史标记误伤。
 
 ## 回放包（§7.7）
 
@@ -223,6 +231,8 @@ cargo clippy -p gf-server --all-targets -- -D warnings
   `mpsc`，房间锁从不 `await` 数据库；`App` 侧补座位归属（`player_id`）后写 PG。
 - 一局落库在同一事务里先插 `settlement_event` 再写 `round_record`（§6.6 的结算计数口径），
   两条都 `ON CONFLICT DO NOTHING`，重放同一局不会写出两条战绩。
+- 启动建表用事务级 advisory lock 串行化：`CREATE TABLE IF NOT EXISTS` 不是并发安全的，
+  两个进程同时首启会撞 `pg_type_typname_nsp_index`，后到的那个会误降级为不落库。
 - `round_record.players` 形如 `[{seat, player_id, rank, team}]`；匿名入座 `player_id` 为 `null`。
   旧场次没有 `team`，战绩接口对应返回 `playerTeam: null`，前端退化为「胜方 N」。
 - `round_record.started_at / ended_at` 用 epoch 毫秒（`bigint`），不用 PG 的时区类型。
@@ -253,8 +263,8 @@ cargo clippy -p gf-server --all-targets -- -D warnings
   不带 token（`GF_REQUIRE_AUTH` 关闭）退化为匿名预留，仅按座位号兑现。
 - **账号表已落库、令牌仍在内存**：`player_profile` 登录即 upsert；验证码表与 refresh 表还在
   进程内（重启失效），换存储不影响 HTTP 契约与字段位。
-- **落库无重试**：写失败只打日志；`settlement_dead_letter` / `settlement_compensation` 两表已建好，
-  补偿流程排在 M3。
+- **落库失败进死信，人工可补写**：三次写失败后写 `settlement_dead_letter`；后台可查看
+  payload 并触发重试，成功后标记 `resolved_at`。`settlement_compensation` 自动补偿流程仍未做。
 - **动作流按局整体写入**：结算时把本局动作一次性 `XADD`，Redis 不可用时该局动作只留在进程内，
   不阻塞结算。
 - **refresh 只存哈希**：库里（现在是内存）存 `sha256(refresh)`，泄库也拿不到可用凭据；
@@ -290,4 +300,6 @@ cargo clippy -p gf-server --all-targets -- -D warnings
 - 服务端行为（幂等、水位、入座分配、广播帧形状）→ `tests/online_round.rs`。
 - 传输层（握手、帧编解码、版本闸门）→ `tests/ws_smoke.rs`。
 - 帧头编号 → `crates/protocol/src/wire.rs` 的单元测试（只增不减）。
+- 实库链路 → `tests/store_live.rs`：设置 `GF_TEST_DATABASE_URL` / `GF_TEST_REDIS_URL` 后跑；
+  规则表与段位结算用独立 schema，断言结束即删，不碰公共库的 `ruleset_deploy` 单例。
 

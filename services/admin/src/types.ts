@@ -50,6 +50,32 @@ export interface UserPage {
   pageSize: number;
 }
 
+export interface AdjustRatingResult {
+  ok: boolean;
+  playerId: string;
+  gameId: string;
+  previousRating: number | null;
+  rating: number;
+  delta: number;
+}
+
+export interface DeadLetter {
+  settlementId: string;
+  matchId: string;
+  roundNo: number;
+  retries: number;
+  failedAtMs: number;
+  resolvedAtMs: number | null;
+  payload: Record<string, unknown>;
+}
+
+export interface DeadLetterPage {
+  items: DeadLetter[];
+  total: number;
+  page: number;
+  pageSize: number;
+}
+
 export interface GameSetting {
   gameId: string;
   displayName: string;

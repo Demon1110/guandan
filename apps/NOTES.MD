@@ -134,7 +134,13 @@ function cstr(ptr) {
 
 5.5 **bot 档位**（`gf_room_new_level` 第 4 参）：0=L0（合法集取最小牌）、1=L1（跟牌+留牌+基础配合）、2=L2（L1+按自然点数记牌与炸弹时机）、3=L3（L1+按**引擎合成牌力**记牌 + 队友配合：搭档控制牌/报牌更少让牌权、残局反压冲线）、4=L4（L3+**残局精确搜索**）。bot 决策只读 `view(seat)` + 合法集 + `BotContext(partner/partner_hand/own_hand/hand_counts)` + `HandPlan`，不读 `State`、不看他人手牌内容（信息隔离红线；`hand_counts` 只是各座剩余张数，牌桌公开可见）。档位在发牌时绑定，开局后锁定。
 
-5.5.2 **炸弹时机（L3/L4 共用，去"无脑炸"）**：无同型非炸牌可压时才评估开炸，优先级为——对手报牌 ≤3 必拦 > 枪不打四（对手 4 张不炸，很可能一手走完）> 炸七不炸八（7 张常见"三张+一炸"该炸、8 张结构未明再等）> 对手出炸弹/压到 J 以上 > 自己残局（≤8 张）搏一手 > 手牌 >12 张不扔弹 > 只有单炸且牌厚则保留。`hand_counts` 全 0（旧调用入口）时退化为不看张数的旧口径。
+5.5.2 **炸弹时机（L0~L4 全档共用 `crates/ai/src/bomb_timing.rs`，去"无脑炸"）**：无同型非炸牌可压时才评估开炸，优先级为——对手报牌 ≤3 必拦 > 枪不打四（对手 4 张不炸，很可能一手走完）> 炸七不炸八（7 张常见"三张+一炸"该炸、8 张结构未明再等）> 对手出炸弹/压到 J 以上 > 自己残局（≤8 张）搏一手 > 手牌 >12 张不扔弹 > 只有单炸且牌厚则保留。`hand_counts` 全 0（旧调用入口）时退化为不看张数的旧口径。
+
+档位强度分三档（`BombTiming`）：**Basic**（L0）只认报牌口诀（≤3 必拦 / 剩 7 该炸），其余不炸；**Standard**（L1）加对手强牌/自己残局，不做单炸保留；**Full**（L2~L4）再加"手牌 >12 且只有单炸则留住"（唯一炸弹不乱扔）。L2 起 `last_top` 用引擎合成牌力位（`synth_rank`），L0/L1 用自然点数。
+
+**防线**：`follow_single_from_plan`（房间算的散张）与 `legal_actions` 在"王压王"等边界上口径可能不一致——L0/L1/L3 取用它前必须在 `legal` 内核对，否则会退化成 `BotIllegal`（已修，牌局走向变化后曾暴露）。
+
+5.5.3 **wasm 体积**：`Cargo.toml` 的 `[profile.release]` 用 `opt-level="z"` + `strip=true`（剥离 name/custom 段），产物从 **1.6MB 降到 ~1.0MB**；不开 LTO（fat/thin 本机链接均 >10 分钟，性价比低）。`apps/web` 与 `apps/phaser` 的 `gf_client_wasm.wasm` 由 `cargo build -p gf-client-wasm --target wasm32-unknown-unknown --release` 产出后同步。
 
 5.5.1 **残局搜索（L4）口径**：各家手牌 ≤12 张启用；未见牌 = 全牌 − 弃牌堆 − 自己手牌，按各座剩余张数做确定性伪随机采样（4 副）；每副假想局跑完美信息 minimax（深度 5、节点预算 8000），按期望名次选动作。牌型/压制判定统一走 `gf_engine::endgame::PatternJudge`（复用 recognize/beats，不另写规则）。不进 `stateHash`、不改存档，同输入同输出。默认约 37ms/手（release），可在 `SearchConfig` 调算力档。
 

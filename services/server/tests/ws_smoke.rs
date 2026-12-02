@@ -1,23 +1,65 @@
 //! WS 传输层冒烟：真实 WebSocket 握手 → 入座 → 收到入座回执与全量快照。
 
+use std::sync::Arc;
 use std::time::Duration;
 
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
 use futures_util::{SinkExt, StreamExt};
 use gf_protocol::gf::protocol::v1 as pb;
 use gf_protocol::wire;
+use http_body_util::BodyExt;
 use prost::Message as _;
+use serde_json::{json, Value};
 use tokio_tungstenite::tungstenite::Message;
+use tower::ServiceExt;
 
-use gf_server::{App, ServerConfig};
+use gf_server::{App, ServerConfig, SmsConfig};
 
 async fn connect(
     addr: std::net::SocketAddr,
 ) -> tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>> {
-    let url = format!("ws://{addr}/ws");
+    connect_with_token(addr, None).await
+}
+
+async fn connect_with_token(
+    addr: std::net::SocketAddr,
+    token: Option<&str>,
+) -> tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>> {
+    let url = match token {
+        Some(token) => format!("ws://{addr}/ws?token={token}"),
+        None => format!("ws://{addr}/ws"),
+    };
     let (socket, _) = tokio_tungstenite::connect_async(url)
         .await
         .expect("WS 连接失败");
     socket
+}
+
+async fn post_json(app: &Arc<App>, path: &str, body: Value) -> (StatusCode, Value) {
+    let request = Request::builder()
+        .method("POST")
+        .uri(path)
+        .header("content-type", "application/json")
+        .body(Body::from(body.to_string()))
+        .expect("请求构造失败");
+    let response = app
+        .clone()
+        .router()
+        .oneshot(request)
+        .await
+        .expect("路由失败");
+    let status = response.status();
+    let bytes = response
+        .into_body()
+        .collect()
+        .await
+        .expect("读响应")
+        .to_bytes();
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
 }
 
 async fn next_frame(
@@ -198,4 +240,67 @@ async fn client_too_old_is_refused() {
     let ack = pb::JoinAck::decode(&body[..]).expect("解码失败");
     assert!(!ack.accept);
     assert_eq!(ack.reason.as_deref(), Some("CLIENT_TOO_OLD"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn kick_closes_authenticated_websocket() {
+    const PHONE: &str = "13700137000";
+    const CODE: &str = "123456";
+    let app = App::new(ServerConfig {
+        admin_token: "gf-dev-admin-token".to_owned(),
+        sms: SmsConfig {
+            test_whitelist: vec![PHONE.to_owned()],
+            test_code: CODE.to_owned(),
+            ..SmsConfig::default()
+        },
+        tick_ms: 50,
+        next_deal_ms: 5_000,
+        ..ServerConfig::default()
+    });
+
+    let (status, _) = post_json(&app, "/api/auth/sms", json!({"phone": PHONE})).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, login) = post_json(
+        &app,
+        "/api/auth/login",
+        json!({"phone": PHONE, "code": CODE, "clientVersion": "0.1.0"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let token = login["token"].as_str().expect("token").to_owned();
+    let player_id = login["playerId"].as_str().expect("playerId").to_owned();
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("绑定随机端口失败");
+    let addr = listener.local_addr().expect("取本地地址失败");
+    let router = app.router();
+    tokio::spawn(async move {
+        axum::serve(listener, router).await.expect("服务启动失败");
+    });
+
+    let mut socket = connect_with_token(addr, Some(&token)).await;
+    let join = pb::JoinRoom {
+        match_id: "match-kick".to_owned(),
+        seat: None,
+        seat_token: String::new(),
+        client_version: "0.1.0".to_owned(),
+    };
+    socket
+        .send(Message::Binary(
+            wire::encode(wire::kind::JOIN_ROOM, &join.encode_to_vec()).into(),
+        ))
+        .await
+        .expect("发入座帧失败");
+    let (kind, body) = next_frame(&mut socket).await.expect("连接提前关闭");
+    assert_eq!(kind, wire::kind::JOIN_ACK);
+    let ack = pb::JoinAck::decode(&body[..]).expect("JoinAck 解码失败");
+    assert!(ack.accept, "登录玩家应能入座");
+
+    // 后台踢人只递增序号并广播；会话应主动退出循环并断开。
+    app.kick_player(&player_id).await;
+    assert!(
+        next_frame(&mut socket).await.is_none(),
+        "被踢玩家的 WS 必须断开"
+    );
 }

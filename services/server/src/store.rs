@@ -33,7 +33,7 @@ const SCHEMA_SQL: &str = concat!(
 );
 
 /// 一局里单个座位的落库行（`round_record.players` 的元素）。
-#[derive(Clone, Debug, serde::Serialize)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct RoundPlayerRow {
     pub seat: u8,
     /// `None` 表示匿名入座。
@@ -120,6 +120,26 @@ pub struct RuleDeployRow {
     pub canary_percent: i32,
     pub previous_full: Option<String>,
     pub updated_at_ms: u64,
+}
+
+/// 后台死信列表的一行；`payload` 保留原始现场，便于运营核对。
+#[derive(Clone, Debug)]
+pub struct AdminDeadLetterRow {
+    pub settlement_id: String,
+    pub match_id: String,
+    pub round_no: i32,
+    pub retries: i32,
+    pub failed_at_ms: u64,
+    pub resolved_at_ms: Option<u64>,
+    pub payload: serde_json::Value,
+}
+
+/// 死信重试结果；调用方按它映射 404 / 409 / 200。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DeadLetterRetryOutcome {
+    NotFound,
+    AlreadyResolved,
+    Retried { round_no: u16 },
 }
 
 /// 存档事件：房间把「不可丢的事实」投给持久化任务，避免在房间锁里 await 数据库。
@@ -575,6 +595,204 @@ impl Store {
             .execute(pg)
             .await?;
         Ok(result.rows_affected() > 0)
+    }
+
+    /// 人工改分：只改 `player_stat.rating`，不伪造 `rating_games` / 场次。
+    ///
+    /// 返回 `(改前积分, 改后积分)`；`None` 表示进程没接 PG。没有统计行时按
+    /// 0 分起算插入一条，保证人工补偿不因“从未打过排位”而失败。
+    pub async fn adjust_player_rating(
+        &self,
+        player_id: &str,
+        game_id: &str,
+        delta: i32,
+        now_ms: u64,
+    ) -> Result<Option<(Option<i32>, i32)>, sqlx::Error> {
+        let Some(pg) = &self.pg else {
+            return Ok(None);
+        };
+        let mut tx = pg.begin().await?;
+        let before: Option<i32> = sqlx::query_scalar(
+            "SELECT rating FROM player_stat \
+             WHERE player_id = $1 AND game_id = $2 FOR UPDATE",
+        )
+        .bind(player_id)
+        .bind(game_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let after = before.unwrap_or(0).saturating_add(delta);
+        sqlx::query(
+            "INSERT INTO player_stat (player_id, game_id, rating, updated_at) \
+             VALUES ($1, $2, $3, $4) \
+             ON CONFLICT (player_id, game_id) DO UPDATE SET \
+               rating = EXCLUDED.rating, updated_at = EXCLUDED.updated_at",
+        )
+        .bind(player_id)
+        .bind(game_id)
+        .bind(after)
+        .bind(now_ms as i64)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(Some((before, after)))
+    }
+
+    /// 后台死信列表；默认只看未解决，`include_resolved=true` 时看全部。
+    pub async fn admin_list_dead_letters(
+        &self,
+        include_resolved: bool,
+        limit: i64,
+        offset: i64,
+    ) -> Result<(Vec<AdminDeadLetterRow>, i64), sqlx::Error> {
+        let Some(pg) = &self.pg else {
+            return Ok((Vec::new(), 0));
+        };
+        let rows = sqlx::query(
+            "SELECT settlement_id, match_id, round_no, retries, failed_at, resolved_at, \
+                    payload::text AS payload_text \
+             FROM settlement_dead_letter \
+             WHERE $1 OR resolved_at IS NULL \
+             ORDER BY failed_at DESC LIMIT $2 OFFSET $3",
+        )
+        .bind(include_resolved)
+        .bind(limit)
+        .bind(offset)
+        .fetch_all(pg)
+        .await?;
+        let total: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM settlement_dead_letter \
+             WHERE $1 OR resolved_at IS NULL",
+        )
+        .bind(include_resolved)
+        .fetch_one(pg)
+        .await?;
+        let items = rows
+            .iter()
+            .map(|row| {
+                let payload_text: String = row.get("payload_text");
+                AdminDeadLetterRow {
+                    settlement_id: row.get("settlement_id"),
+                    match_id: row.get("match_id"),
+                    round_no: row.get("round_no"),
+                    retries: row.get("retries"),
+                    failed_at_ms: row.get::<i64, _>("failed_at") as u64,
+                    resolved_at_ms: row.get::<Option<i64>, _>("resolved_at").map(|v| v as u64),
+                    payload: serde_json::from_str(&payload_text)
+                        .unwrap_or(serde_json::Value::String(payload_text)),
+                }
+            })
+            .collect();
+        Ok((items, total))
+    }
+
+    /// 从死信 payload 重建 `RoundRow` 并重放落库；成功后写 `resolved_at`。
+    ///
+    /// 失败时保留死信并累加 `retries`，由后台再次触发；写入本身是幂等的，
+    /// 即使上一次已落库但没来得及标记 resolved，重试也不会重复出数。
+    pub async fn retry_dead_letter(
+        &self,
+        settlement_id: &str,
+        now_ms: u64,
+    ) -> Result<DeadLetterRetryOutcome, sqlx::Error> {
+        let Some(pg) = &self.pg else {
+            return Ok(DeadLetterRetryOutcome::NotFound);
+        };
+        let row = sqlx::query(
+            "SELECT match_id, round_no, payload::text AS payload_text, resolved_at \
+             FROM settlement_dead_letter WHERE settlement_id = $1",
+        )
+        .bind(settlement_id)
+        .fetch_optional(pg)
+        .await?;
+        let Some(row) = row else {
+            return Ok(DeadLetterRetryOutcome::NotFound);
+        };
+        if row.get::<Option<i64>, _>("resolved_at").is_some() {
+            return Ok(DeadLetterRetryOutcome::AlreadyResolved);
+        }
+        let match_id: String = row.get("match_id");
+        let round_no: i32 = row.get("round_no");
+        let round_no = u16::try_from(round_no)
+            .map_err(|_| sqlx::Error::Protocol("死信局号越界".to_owned()))?;
+        let payload_text: String = row.get("payload_text");
+        let payload: serde_json::Value = serde_json::from_str(&payload_text)
+            .map_err(|err| sqlx::Error::Protocol(format!("死信 payload 非法：{err}")))?;
+        let players: Vec<RoundPlayerRow> = serde_json::from_value(
+            payload
+                .get("players")
+                .cloned()
+                .ok_or_else(|| sqlx::Error::Protocol("死信 payload 缺 players".to_owned()))?,
+        )
+        .map_err(|err| sqlx::Error::Protocol(format!("死信 players 非法：{err}")))?;
+        let ranks: Vec<u8> = serde_json::from_value(
+            payload
+                .get("ranks")
+                .cloned()
+                .ok_or_else(|| sqlx::Error::Protocol("死信 payload 缺 ranks".to_owned()))?,
+        )
+        .map_err(|err| sqlx::Error::Protocol(format!("死信 ranks 非法：{err}")))?;
+        let levels_after: Vec<u8> = serde_json::from_value(
+            payload
+                .get("levelsAfter")
+                .cloned()
+                .ok_or_else(|| sqlx::Error::Protocol("死信 payload 缺 levelsAfter".to_owned()))?,
+        )
+        .map_err(|err| sqlx::Error::Protocol(format!("死信 levelsAfter 非法：{err}")))?;
+        let result_json = payload
+            .get("result")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned)
+            .unwrap_or_else(|| {
+                payload
+                    .get("result")
+                    .cloned()
+                    .unwrap_or_default()
+                    .to_string()
+            });
+        let ruleset_version = payload
+            .get("rulesetVersion")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let started_at_ms = payload
+            .get("startedAt")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0);
+        let ended_at_ms = payload
+            .get("endedAt")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(now_ms);
+        let round = RoundRow {
+            match_id,
+            round_no,
+            players,
+            ranks,
+            result_json,
+            levels_after,
+            ruleset_version,
+            started_at_ms,
+            ended_at_ms,
+        };
+        if let Err(err) = Self::write_round(pg, &round).await {
+            let _ = sqlx::query(
+                "UPDATE settlement_dead_letter \
+                 SET retries = retries + 1, failed_at = $2 WHERE settlement_id = $1",
+            )
+            .bind(settlement_id)
+            .bind(now_ms as i64)
+            .execute(pg)
+            .await;
+            return Err(err);
+        }
+        sqlx::query(
+            "UPDATE settlement_dead_letter \
+             SET resolved_at = $2, retries = retries + 1 WHERE settlement_id = $1",
+        )
+        .bind(settlement_id)
+        .bind(now_ms as i64)
+        .execute(pg)
+        .await?;
+        Ok(DeadLetterRetryOutcome::Retried { round_no })
     }
 
     /// 后台概览统计；`since_ms` 用于「近 24h」。
@@ -1284,6 +1502,14 @@ impl Store {
 }
 
 async fn apply_schema(pool: &PgPool) -> Result<(), sqlx::Error> {
+    // `CREATE TABLE IF NOT EXISTS` 本身不是并发安全的：两个进程同时首启时，
+    // 会撞 `pg_type_typname_nsp_index`，后到的那个直接降级成不落库。
+    // 用事务级 advisory lock 把建表串行化，锁随 commit/rollback 自动释放。
+    let mut tx = pool.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+        .bind(0x6766_5F73_6368_6D65_i64)
+        .execute(&mut *tx)
+        .await?;
     for statement in SCHEMA_SQL.split(';') {
         let statement = statement.trim();
         // 只有注释的片段（文件头的说明）直接跳过；带注释的正文交给 PG 自己吃掉。
@@ -1293,9 +1519,9 @@ async fn apply_schema(pool: &PgPool) -> Result<(), sqlx::Error> {
         if statement.is_empty() || comment_only {
             continue;
         }
-        sqlx::query(statement).execute(pool).await?;
+        sqlx::query(statement).execute(&mut *tx).await?;
     }
-    Ok(())
+    tx.commit().await
 }
 
 fn profile_from_row(row: &sqlx::postgres::PgRow) -> Profile {

@@ -4,13 +4,21 @@ import { ApiError, adminApi } from "../api";
 import DataState from "../components/DataState.vue";
 import PagerBar from "../components/PagerBar.vue";
 import { endReasonLabel, formatDateTime, formatDuration, modeLabel } from "../lib/format";
-import type { AdminMatch, MatchPage } from "../types";
+import { toast } from "../lib/toast";
+import type { AdminMatch, DeadLetter, DeadLetterPage, MatchPage } from "../types";
 
 const pageSize = 20;
 const page = ref(1);
 const data = ref<MatchPage | null>(null);
 const loading = ref(false);
 const error = ref("");
+
+const deadPageSize = 10;
+const deadPage = ref(1);
+const deadData = ref<DeadLetterPage | null>(null);
+const deadLoading = ref(false);
+const deadError = ref("");
+const retryingId = ref("");
 
 async function load() {
   loading.value = true;
@@ -24,9 +32,47 @@ async function load() {
   }
 }
 
+async function loadDeadLetters() {
+  deadLoading.value = true;
+  deadError.value = "";
+  try {
+    deadData.value = await adminApi.deadLetters({
+      includeResolved: false,
+      page: deadPage.value,
+      pageSize: deadPageSize,
+    });
+  } catch (err) {
+    deadError.value = err instanceof ApiError ? err.message : "结算死信加载失败。";
+  } finally {
+    deadLoading.value = false;
+  }
+}
+
 function changePage(next: number) {
   page.value = next;
   load();
+}
+
+function changeDeadPage(next: number) {
+  deadPage.value = next;
+  loadDeadLetters();
+}
+
+async function retry(letter: DeadLetter) {
+  retryingId.value = letter.settlementId;
+  try {
+    const result = await adminApi.retryDeadLetter(letter.settlementId);
+    toast(`死信 ${result.settlementId} 已补写，第 ${result.roundNo} 局落库。`);
+    await Promise.all([loadDeadLetters(), load()]);
+  } catch (err) {
+    toast(err instanceof ApiError ? err.message : "死信重试失败。", "error");
+  } finally {
+    retryingId.value = "";
+  }
+}
+
+function payloadText(letter: DeadLetter): string {
+  return JSON.stringify(letter.payload, null, 2);
 }
 
 function duration(match: AdminMatch): string {
@@ -34,7 +80,10 @@ function duration(match: AdminMatch): string {
   return formatDuration(Math.max(0, match.endedAtMs - match.startedAtMs));
 }
 
-onMounted(load);
+onMounted(() => {
+  load();
+  loadDeadLetters();
+});
 </script>
 
 <template>
@@ -112,5 +161,105 @@ onMounted(load);
         <PagerBar :page="page" :page-size="pageSize" :total="data.total" @change="changePage" />
       </div>
     </template>
+
+    <section class="section-block">
+      <div class="section-head">
+        <div>
+          <p class="eyebrow">DEAD LETTERS</p>
+          <h3>结算死信</h3>
+          <p class="section-head__desc">
+            一局结算三次写库失败后进入这里。补写会从 payload 重建局记录，成功即标记解决，不会重复出数。
+          </p>
+        </div>
+        <div class="section-head__actions">
+          <span v-if="deadData" class="muted">待处理 {{ deadData.total }} 条</span>
+          <button class="btn btn--ghost btn--sm" type="button" :disabled="deadLoading" @click="loadDeadLetters">
+            {{ deadLoading ? "刷新中…" : "刷新" }}
+          </button>
+        </div>
+      </div>
+
+      <DataState
+        v-if="!deadData && deadLoading"
+        kind="loading"
+        title="正在读取结算死信"
+        message="未接 PostgreSQL 时这里为空。"
+      />
+      <DataState
+        v-else-if="!deadData && deadError"
+        kind="error"
+        title="结算死信加载失败"
+        :message="deadError"
+      >
+        <button class="btn btn--primary btn--sm" type="button" @click="loadDeadLetters">重新加载</button>
+      </DataState>
+
+      <template v-else-if="deadData">
+        <div v-if="deadError" class="inline-alert inline-alert--error" role="alert">
+          {{ deadError }}
+          <button class="text-link" type="button" @click="loadDeadLetters">重试</button>
+        </div>
+
+        <div v-if="deadData.items.length === 0" class="panel">
+          <DataState
+            kind="empty"
+            title="没有待处理的结算死信"
+            message="当前所有对局结算都已写库，或服务端尚未接 PostgreSQL。"
+          />
+        </div>
+
+        <div v-else class="table-card" :class="{ 'is-loading': deadLoading }">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>死信</th>
+                <th>场次 / 局号</th>
+                <th>重试</th>
+                <th>失败时间</th>
+                <th class="data-table__action">操作</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="letter in deadData.items" :key="letter.settlementId">
+                <td data-label="死信">
+                  <div class="stacked">
+                    <strong class="mono">{{ letter.settlementId }}</strong>
+                    <details>
+                      <summary>查看 payload</summary>
+                      <pre class="json-preview">{{ payloadText(letter) }}</pre>
+                    </details>
+                  </div>
+                </td>
+                <td data-label="场次 / 局号">
+                  <div class="stacked">
+                    <span class="mono">{{ letter.matchId }}</span>
+                    <small class="muted">第 {{ letter.roundNo }} 局</small>
+                  </div>
+                </td>
+                <td data-label="重试"><span class="mono">{{ letter.retries }}</span></td>
+                <td data-label="失败时间">{{ formatDateTime(letter.failedAtMs) }}</td>
+                <td class="data-table__action" data-label="操作">
+                  <button
+                    class="btn btn--primary btn--sm"
+                    type="button"
+                    :disabled="retryingId === letter.settlementId"
+                    @click="retry(letter)"
+                  >
+                    {{ retryingId === letter.settlementId ? "补写中…" : "补写" }}
+                  </button>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+
+          <PagerBar
+            :page="deadPage"
+            :page-size="deadPageSize"
+            :total="deadData.total"
+            @change="changeDeadPage"
+          />
+        </div>
+      </template>
+    </section>
   </div>
 </template>
