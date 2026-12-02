@@ -194,3 +194,14 @@ node apps/web/test_flush_windows.mjs
 - bot 在发牌时绑定，档位开局后锁定；换档位要回大厅重开。
 - 推荐拆分（`gf_room_plan`）只按本座位手牌算，纯只读、不写状态、不进 `stateHash`；牌力比较一律用房间算好的
   「牌力值」（级牌按 `levelInsert` 提升、王最大），bot 不按原始点数猜，否则会把级牌当小牌、出的手被房间判非法。
+
+## 离线回放观战（M3 · §7.7）
+
+`replay.html` 是纯前端观战页，不走 wasm、不订阅在线房间，只读服务端导出的回放 zip：
+
+- 拖入 zip（或点选文件）即可加载，支持 stored / deflate-raw 两种压缩方式；
+- 也可用 `?match=<matchId>&token=<accessToken>` 从 `/api/replays/{matchId}` 直接拉包；
+- 座位卡 + 上一步/播放/下一步/滑杆逐帧查看动作与 `stateHash`，底部展示 `logs.txt` 与 manifest 元信息。
+
+静态服务同样用 `pwsh -File apps/web/serve.ps1`，打开 <http://127.0.0.1:8123/replay.html>。
+CLI 的逐步哈希重演仍以 `tools/replay-viewer` 为准。

@@ -30,7 +30,7 @@ cargo clippy -p gf-server --all-targets -- -D warnings
 | 段 | 关键字段 | 说明 |
 | --- | --- | --- |
 | `[server]` | `bind`、`tick_ms`、`room_code_ttl_ms`、`match_timeout_ms`、`require_auth` | 监听与房间节拍 |
-| `[security]` | `auth_salt`、`jwt_secret` | 手机号哈希盐、token 签名密钥；默认值是开发串，启动告警 |
+| `[security]` | `auth_salt`、`jwt_secret`、`metrics_token` | 手机号哈希盐、token 签名密钥；`metrics_token` 非空时 `/metrics` 要求 `Bearer` |
 | `[database]` | `url`、`max_connections`、`connect_timeout_ms` | 留空 = 不落库 |
 | `[redis]` | `url`、`snapshot_ttl_ms`、`snapshot_interval_ms`、`actions_max_len` | 留空 = 不写快照/动作流/队列镜像 |
 | `[sms]` | `provider`、`api_key`、`sign`、`text_template`、`template_id`、`send_enabled`、`send_whitelist`、`test_whitelist`、`test_code` | 见下 |
@@ -55,6 +55,8 @@ cargo clippy -p gf-server --all-targets -- -D warnings
 | `GF_SMS_PROVIDER` / `GF_SMS_API_KEY` | 覆盖 `[sms].provider` / `[sms].api_key` |
 | `GF_SMS_SEND_ENABLED` / `GF_SMS_TEST_WHITELIST` / `GF_SMS_TEST_CODE` | 覆盖 `[sms].send_enabled` / `[sms].test_whitelist` / `[sms].test_code` |
 | `GF_REQUIRE_AUTH` | `1`/`true` 时玩家侧接口与 WS 都必须带 access token |
+| `GF_METRICS_TOKEN` | 非空时 `/metrics` 要求 `Authorization: Bearer <token>`；留空为开放抓取 |
+| `GF_COMPLIANCE_ENABLED` / `GF_COMPLIANCE_PROVIDER` | 未成年人合规适配层开关与通道；默认关 / `stub` |
 | `GF_BIND`、`GF_TICK_MS`、`GF_ROOM_CODE_TTL_MS`、`GF_MATCH_TIMEOUT_MS` 等 | 覆盖 `[server]` 同名项 |
 
 ## 分层
@@ -177,6 +179,8 @@ cargo clippy -p gf-server --all-targets -- -D warnings
 | `GET` | `/api/admin/matches` | 已结束对局列表（PG 的 `match_record`） |
 | `GET` | `/api/admin/rulesets` | 规则注册表、当前全量/灰度/上一版发布态 |
 | `POST` | `/api/admin/rulesets` | `{version, sourceYaml}`；解析 + L1/L2 校验，失败拒绝入库 |
+| `POST` | `/api/admin/rulesets/parse` | `{sourceYaml}` → `{blocks, rulesetId, validation}`；后台积木视图回填用，语法错 400、结构错 422 |
+| `GET` | `/api/admin/reconciliation` | §6.6 对账快照：`settlementEvents` / `roundRecords` / `deadLettersPending` / `difference` / `balanced`；无 PG 时 503 |
 | `POST` | `/api/admin/rulesets/{version}/dry-run` | 投递 L1–L4 异步任务，返回 `202` + `job` |
 | `GET` | `/api/admin/rulesets/dry-runs/{jobId}` | 轮询 dry-run：`running` / `done` / `failed` + 完整报告 |
 | `POST` | `/api/admin/rulesets/{version}/canary` | `{percent}`（1–50）；要求 L1–L4 零 finding |
@@ -219,6 +223,42 @@ cargo clippy -p gf-server --all-targets -- -D warnings
 封禁/踢人：`PATCH` 置 `disabled` 或显式 `kick` 时，`App` 递增全局踢人序号并广播；
 每个 WS 会话持有自己的基线序号，只比较连接建立后的新标记，命中即退出读循环并断开。
 这样既能断开当前连接，又不会让之后重新登录的新连接被历史标记误伤。
+
+## 可观测与告警（§7.2 / §7.5）
+
+`GET /metrics` 输出 Prometheus 文本（配置 `GF_METRICS_TOKEN` 后要求 Bearer）：
+
+- 计数器：`gf_statehash_mismatch_total`、`gf_viewhash_mismatch_total`、`gf_action_illegal_total`、
+  `gf_action_cpu_overrun_total`、`gf_action_quota_exceeded_total`、`gf_room_panic_total`、
+  `gf_room_create_fail_total`、`gf_reconnect_success_total` / `_fail_total`、
+  `gf_settlement_dead_letter_total`、`gf_ruleset_validation_fail_total`、
+  `gf_replay_export_total`、`gf_canary_illegal_total`、`gf_canary_action_total`、`gf_room_active`。
+- 直方图：`gf_action_ack_ms`（le 100/300/500/1000/+Inf），动作回执时延的告警基线。
+- 现场：`gf_statehash_mismatch_info{match_id,seat}` 保留最近 16 条不一致记录；导出回放遇到
+  `verified=false` 也算一次 `statehash_mismatch`（§7.5 自动导出动作已落地，通知仍由值班流程接）。
+
+## 发布链演练与压测
+
+```powershell
+# 非法 RuleSet 必被拦：5 个 invalid 夹具逐个注入注册入口，断言无草稿残留、发布态不变
+cargo test -p gf-server --test release_drill -- --nocapture
+
+# S6 动作回执 P99 < 100ms（默认 60s、20 房、每房 2 次/秒；strict 时超预算直接 fail）
+$env:GF_LOAD_SECONDS=60; $env:GF_LOAD_ROOMS=20; $env:GF_LOAD_RPS=2; $env:GF_LOAD_STRICT=1
+cargo test -p gf-server --test load_minute -- --ignored --nocapture
+```
+
+压测走真实 WS 入座与 `SubmitAction`，客户端侧统计 `ActionAck` 往返时延，并回读
+`/metrics` 的 `gf_action_ack_ms_count` 确认样本确实打在动作链路（2026-12-02 基线：
+2360 样本，P50 2.3ms / P99 7.7ms / Max 12.1ms）。
+
+## 合规适配层（U12）
+
+`GET /api/compliance/status?playerId=<id>`（也接受登录态）→ `{verified, minor, dailyMinutesLeft}`。
+默认 `compliance_enabled=false`，恒返回 `{true,false,-1}`；打开且 `provider != "stub"` 时回
+`501 COMPLIANCE_ADAPTER_MISSING`，stub 通道按档案是否存在给 `verified`，无身份 401。
+
+
 
 ## 回放包（§7.7）
 

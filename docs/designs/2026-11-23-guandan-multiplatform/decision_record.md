@@ -933,3 +933,24 @@
 | 8 | 补缺类 Major 的判定边界（不得用于引入新设计决策）：补缺类 Major = 不引入任何新的设计决策、只是把已经裁决过的内容补齐到字段级承载的 Major（round-06-lite 的 F9-01/F9-02/F9-03 均属此类）；凡出现新的设计取舍、新规则、新契约方向，仍必须回用户裁决，不得套用本条；套用本条的只有补字段级承载类，不含任何新取舍 | — | settled（用户 2026-11-23 裁决） |
 | 9 | M0 实现期暴露的 8 条口径对齐（§12.2 第十一次变更）：用户 2026-11-24 逐条表态，8 条全部确认，口径生效 | 用户 | 已追认（closed，2026-11-24，8/8 确认） |
 | 10 | M0 gate 2 纸面推演暴露 14 条 schema 缺口（其中 2 条阻断 M1），且 PRNG/洗牌/发牌顺序三项设计从未规定 | 用户 | **已裁（2026-11-24）**：随机源取「BLAKE3(seed‖counter) 派生」、两条阻断项「两条都现在补」、交互草图取「文本 + ASCII 线框」；已落 §12.2 第十二次变更。剩余 12 条缺口留作新原语候选，M1 开工前逐条裁 |
+
+## M3 实现期补充契约（2026-12-02，用户授权补录）
+
+> 本段由用户 2026-12-02 明确指示补录，只登记**实现期新增、设计稿尚未承载**的对外契约；`design_draft.md` 仍然冻结，
+> 正式合入仍按 EGM 流程由项目方落笔（拟编入 §12.2 第三十八次变更）。未列出的既有契约一律以设计稿为准。
+
+| 编号 | 主题 | 契约（字段级） | 状态 |
+| --- | --- | --- | --- |
+| M3-01 | 合规状态接口（U12） | `GET /api/compliance/status`，入参 `playerId`（也可用登录态）；响应 `{verified: bool, minor: bool, dailyMinutesLeft: int}`。`compliance_enabled=false` 时恒 `{true,false,-1}`；打开且 `provider != "stub"` 时 `501 COMPLIANCE_ADAPTER_MISSING`；stub 按档案是否存在给 `verified`；无身份 `401 AUTH_INVALID`。法务书面答复到达后，本接口转为 M3 硬 gate | settled（用户 2026-12-02 授权补录） |
+| M3-02 | 指标出口（§7.2 / §7.5） | `GET /metrics`，Prometheus 文本。计数器：`gf_statehash_mismatch_total`、`gf_viewhash_mismatch_total`、`gf_action_illegal_total`、`gf_action_cpu_overrun_total`、`gf_action_quota_exceeded_total`、`gf_room_panic_total`、`gf_room_create_fail_total`、`gf_reconnect_success_total`、`gf_reconnect_fail_total`、`gf_settlement_dead_letter_total`、`gf_ruleset_validation_fail_total`、`gf_replay_export_total`、`gf_canary_illegal_total`、`gf_canary_action_total`、`gf_room_active`；直方图 `gf_action_ack_ms`（le 100/300/500/1000/+Inf）；现场 `gf_statehash_mismatch_info{match_id,seat}` 保留最近 16 条。`GF_METRICS_TOKEN` 非空时要求 `Authorization: Bearer`，留空按开放抓取（用户 2026-12-02 裁定保持开放） | settled（用户 2026-12-02 裁定） |
+| M3-03 | 规则源码解析 | `POST /api/admin/rulesets/parse`，入参 `{sourceYaml}` → `{blocks, rulesetId, validation}`；空或超 512KB `RULE_SOURCE_INVALID`、YAML 语法错 `400 RULE_YAML_SYNTAX`、结构错 `422 RULE_YAML_INVALID`；仅 L1/L2，不落草稿、不触发发布。权限同注册（`EditRuleset`） | settled（用户 2026-12-02 授权补录） |
+| M3-04 | 对账报表（§6.6 R15） | `GET /api/admin/reconciliation` → `{settlementEvents, roundRecords, deadLettersPending, difference, balanced, generatedAtMs}`；`difference = settlementEvents - roundRecords - deadLettersPending`，0 才 `balanced`；无 PG `503 STORAGE_UNAVAILABLE`。只告警、不冻结 | settled（用户 2026-12-02 授权补录） |
+| M3-05 | 客户端摘要字段 | `JoinRoom` 新增 `string client_platform = 5`；可选，只进回放包 `client_summary.json`，不参与任何判定；老客户端留空串 | settled（用户 2026-12-02 授权补录） |
+| M3-06 | 回放包字段级口径（§7.7） | `logs.txt`：首行 `match/seed/steps/verified`，随后每步一行 `roomSeq/roundNo/stateHash/action`，按本局 trace 裁剪；`client_summary.json`：`matchId` + `seats[{seat,clientVersion,platform,lastRoomSeq,lastSeatSeq}]`，未上报为空串/0；`manifest.json` 字段沿用 §7.7 | settled（用户 2026-12-02 授权补录） |
+| M3-07 | 错误码补录（§5.7 增补） | `COMPLIANCE_ADAPTER_MISSING`（501）、`RULE_SOURCE_INVALID`（400）、`RULE_YAML_SYNTAX`（400）、`RULE_YAML_INVALID`（422）、`RULE_VALIDATION_FAILED`（422）、`RULE_VERSION_EXISTS`（409）、`RULE_GATE_NOT_PASSED`（409）、`DRY_RUN_IN_PROGRESS`（409）、`NOTHING_TO_ROLLBACK`（409）；另含上批 `INVITE_CODE_USED`、`ADMIN_LOGIN_FAILED`、`ADMIN_TOTP_INVALID`、`ADMIN_ACCOUNT_DISABLED`、`ACCOUNT_*`、`LAST_ADMIN_PROTECTED`、`REPLAY_*` | settled（用户 2026-12-02 授权补录） |
+| M3-08 | 发布演练与压测口径 | 演练：5 个 invalid 夹具注入注册入口必须 4xx 拒绝，注册表零残留、发布态不变、每次拒绝一条 `ruleset.register_failed`，随后合法夹具可正常注册；压测：S6 动作回执 P99 < 100ms（100/300/500/1000 桶），60s / 20 房 / 2 rps 为基线，strict 模式超预算即失败 | settled（用户 2026-12-02 裁定） |
+| M3-09 | 观战页 | `apps/web/replay.html` 离线只读回放 zip，不订阅在线房间、不走 wasm；支持 stored / deflate-raw，`?match=&token=` 可从 `/api/replays/{matchId}` 拉包；CLI 逐步哈希重演仍以 `tools/replay-viewer` 为权威 | settled（用户 2026-12-02 授权补录） |
+
+**未动**：`design_draft.md` 正文与既有 §12.2 各次变更、§5.7 既有错误码取值、§7.7 既有 manifest 字段、`stateHash` 段集与锚点、ABI 布局、RuleSet schema 既有键。
+
+**代价**：M3-01 在法务答复“要接”后由软接口升级为硬 gate，届时 `compliance_enabled` 默认值需从 `false` 改为 `true` 并补未成年时段限制；M3-02 的开放抓取依赖内网边界，公网部署必须补 `GF_METRICS_TOKEN`。

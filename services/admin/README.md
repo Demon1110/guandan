@@ -48,8 +48,9 @@ npm run dev
 | `/#/` | 总览 | 账号规模、近 24h 新增与对局、在线房间、存储与 Redis 状态、当前玩法摘要 |
 | `/#/users` | 用户管理 | 按玩家 ID / 昵称 / 手机尾号检索，按启用状态筛选，分页，启用或禁用账号 |
 | `/#/games` | 玩法配置 | 展示名、对外开关、开放模式（休闲 / 排位 / 混合）、结算续局间隔；保存后立即生效 |
-| `/#/rules` | 规则发布 | 注册规则集源码（L1/L2 即时校验）、异步 dry-run L1–L4、按比例灰度、全量与一键回滚；展示四级校验结果与 findings |
+| `/#/rules` | 规则发布 | 注册规则集源码（L1/L2 即时校验）、异步 dry-run L1–L4、按比例灰度、全量与一键回滚；默认「积木（主）」编辑，切「源码（高级）」看/改 YAML，两态可互转（只保证字段级等价） |
 | `/#/matches` | 对局记录 | 已结束场次列表：场次、模式、胜方、结束原因、开始时间、时长；每场可导出 ZIP 回放包（写审计） |
+| `/#/reconciliation` | 每日对账 | §6.6 条数对账：结算事件 / 局记录 / 未补写死信与差异，差异非 0 显示 DIFF，只告警不冻结 |
 | `/#/audits` | 审计日志 | 最近 100 条后台写操作，按用户 / 玩法筛选 |
 | `/#/invites` | 手动发码 | 短信故障兜底：发 8 位、7 天有效、一码一用的邀请码，并核对已发码状态 |
 | `/#/accounts` | 后台账号 | 建号（返回一次性 TOTP 密钥）、改角色、停启用、重置动态码；最后一个管理员受保护 |
@@ -93,7 +94,7 @@ services/admin/
 │  ├─ layouts/AdminLayout.vue
 │  ├─ components/          # Toast、确认弹窗、状态胶囊、空态、分页、导航图标
 │  ├─ lib/                 # 时间/模式等格式化、toast 状态
-│  └─ views/               # 登录、总览、用户、玩法、规则发布、对局、审计、发码、后台账号
+│  └─ views/               # 登录、总览、用户、玩法、规则发布、对局、对账、审计、发码、后台账号
 └─ dist/                   # 构建产物，不入库
 ```
 
@@ -112,6 +113,7 @@ services/admin/
 | `GET` | `/api/admin/matches` | 对局记录 |
 | `GET` | `/api/admin/rulesets` | 规则注册表与发布态 |
 | `POST` | `/api/admin/rulesets` | 注册规则集源码 |
+| `POST` | `/api/admin/rulesets/parse` | 源码 YAML → 积木树回填（切回积木视图时调用） |
 | `POST` | `/api/admin/rulesets/{version}/dry-run` | 启动异步 dry-run |
 | `GET` | `/api/admin/rulesets/dry-runs/{jobId}` | 轮询 dry-run 报告 |
 | `POST` | `/api/admin/rulesets/{version}/canary` | 灰度发布 |
@@ -126,5 +128,6 @@ services/admin/
 | `POST` | `/api/admin/invite-codes` | 发一个邀请码 |
 | `GET` | `/api/admin/invite-codes` | 已发码列表与状态核对 |
 | `GET` | `/api/admin/replays/{matchId}` | 导出 ZIP 回放包 |
+| `GET` | `/api/admin/reconciliation` | 对账快照（条数与差异） |
 
 完整契约、错误码和没有 PG 时的降级行为见 `services/server/README.md` 的「运营后台接口」一节。
