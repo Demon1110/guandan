@@ -53,8 +53,14 @@ pub struct ServerConfig {
     pub jwt_secret: String,
     /// 运营后台独立令牌（`Authorization: Bearer`）。空串 = 后台接口关闭。
     pub admin_token: String,
+    /// `/metrics` 抓取令牌。空串 = 不鉴权（仅限内网/本机）。
+    pub metrics_token: String,
     /// 是否强制所有玩家侧接口与 WS 入座都带 access token。
     pub require_auth: bool,
+    /// 合规适配层开关（U12 书面答复为“要接”后才打开）。
+    pub compliance_enabled: bool,
+    /// 合规适配器实现：`stub`（占位，恒返成年人）或具体供应商名。
+    pub compliance_provider: String,
     /// PostgreSQL 连接与池参数。
     pub database: DatabaseConfig,
     /// Redis 连接与键参数。
@@ -179,7 +185,10 @@ impl Default for ServerConfig {
             jwt_secret: "gf-dev-jwt-secret-change-me".to_owned(),
             // 本地联调默认开一个显式后台令牌；生产必须由 GF_ADMIN_TOKEN 注入。
             admin_token: "gf-dev-admin-token".to_owned(),
+            metrics_token: String::new(),
             require_auth: false,
+            compliance_enabled: false,
+            compliance_provider: "stub".to_owned(),
             database: DatabaseConfig::default(),
             redis: RedisConfig::default(),
             sms: SmsConfig::default(),
@@ -264,6 +273,15 @@ impl ServerConfig {
         if let Some(v) = file.server.require_auth {
             self.require_auth = v;
         }
+        if let Some(v) = file.compliance.enabled {
+            self.compliance_enabled = v;
+        }
+        if let Some(v) = file.compliance.provider {
+            let provider = v.trim().to_ascii_lowercase();
+            if !provider.is_empty() {
+                self.compliance_provider = provider;
+            }
+        }
         if let Some(v) = file.security.auth_salt {
             self.auth_salt = v;
         }
@@ -272,6 +290,9 @@ impl ServerConfig {
         }
         if let Some(v) = file.security.admin_token {
             self.admin_token = v.trim().to_owned();
+        }
+        if let Some(v) = file.security.metrics_token {
+            self.metrics_token = v.trim().to_owned();
         }
         if let Some(v) = file.database.url {
             self.database.url = non_empty(v);
@@ -387,8 +408,19 @@ impl ServerConfig {
         if let Ok(v) = env::var("GF_ADMIN_TOKEN") {
             self.admin_token = v.trim().to_owned();
         }
+        if let Ok(v) = env::var("GF_METRICS_TOKEN") {
+            self.metrics_token = v.trim().to_owned();
+        }
         if let Ok(v) = env::var("GF_REQUIRE_AUTH") {
             self.require_auth = matches!(v.trim(), "1" | "true" | "TRUE" | "True" | "yes");
+        }
+        if let Ok(v) = env::var("GF_COMPLIANCE_ENABLED") {
+            self.compliance_enabled = matches!(v.trim(), "1" | "true" | "TRUE" | "True" | "yes");
+        }
+        if let Ok(v) = env::var("GF_COMPLIANCE_PROVIDER") {
+            if !v.trim().is_empty() {
+                self.compliance_provider = v.trim().to_ascii_lowercase();
+            }
         }
         if let Ok(v) = env::var("GF_DATABASE_URL") {
             self.database.url = non_empty(v);
@@ -566,6 +598,14 @@ struct FileConfig {
     database: DatabaseSection,
     redis: RedisSection,
     sms: SmsSection,
+    compliance: ComplianceSection,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct ComplianceSection {
+    enabled: Option<bool>,
+    provider: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -591,6 +631,7 @@ struct SecuritySection {
     auth_salt: Option<String>,
     jwt_secret: Option<String>,
     admin_token: Option<String>,
+    metrics_token: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]

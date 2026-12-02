@@ -829,6 +829,7 @@ pub fn router() -> Router<std::sync::Arc<App>> {
             "/api/admin/rulesets",
             get(list_rulesets).post(register_ruleset),
         )
+        .route("/api/admin/rulesets/parse", post(parse_ruleset_source))
         .route("/api/admin/rulesets/{version}/dry-run", post(start_dry_run))
         .route("/api/admin/rulesets/dry-runs/{job_id}", get(get_dry_run))
         .route("/api/admin/rulesets/{version}/canary", post(canary_ruleset))
@@ -842,6 +843,7 @@ pub fn router() -> Router<std::sync::Arc<App>> {
             get(list_invite_codes).post(create_invite_code),
         )
         .route("/api/admin/replays/{match_id}", get(export_replay))
+        .route("/api/admin/reconciliation", get(reconciliation))
         .route("/api/admin/auth/login", post(admin_login))
         .route(
             "/api/admin/accounts",
@@ -1469,6 +1471,22 @@ async fn dead_letters(
     }
 }
 
+async fn reconciliation(State(app): State<std::sync::Arc<App>>, headers: HeaderMap) -> Response {
+    if let Err(resp) = require(&app, &headers, AdminPerm::View) {
+        return *resp;
+    }
+    let Some(store) = app.store().filter(|store| store.pg_enabled()) else {
+        return storage_unavailable();
+    };
+    match store.reconciliation_report().await {
+        Ok(report) => Json(report).into_response(),
+        Err(err) => {
+            eprintln!("[admin] 对账报表查询失败：{err}");
+            storage_unavailable()
+        }
+    }
+}
+
 async fn retry_dead_letter(
     State(app): State<std::sync::Arc<App>>,
     headers: HeaderMap,
@@ -1706,6 +1724,7 @@ async fn export_replay(
     };
     match room.export_replay().await {
         Ok(pkg) => {
+            crate::metrics::Metrics::inc(&crate::metrics::global().replay_export_total);
             if !pkg.verified {
                 eprintln!("[admin] {match_id} 重放末态与权威不一致，包仍导出待排查");
             }
@@ -1732,7 +1751,7 @@ async fn export_replay(
             );
             if let Ok(value) = axum::http::HeaderValue::from_str(&format!(
                 "attachment; filename=\"{}-replay.zip\"",
-                match_id.replace(|c: char| c == '"' || c == '\\', "")
+                match_id.replace(['"', '\\'], "")
             )) {
                 resp_headers.insert(axum::http::header::CONTENT_DISPOSITION, value);
             }
@@ -2322,6 +2341,62 @@ async fn list_rulesets(State(app): State<std::sync::Arc<App>>, headers: HeaderMa
     .into_response()
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ParseRuleRequest {
+    source_yaml: String,
+}
+
+/// 源码 → 积木：只做 YAML 语法解析 + L1/L2 校验，返回规范化 JSON 供前端恢复积木。
+/// 前端不常驻第二套 YAML 解析器（D7）；注册仍走 `register_ruleset`。
+async fn parse_ruleset_source(
+    State(app): State<std::sync::Arc<App>>,
+    headers: HeaderMap,
+    Json(body): Json<ParseRuleRequest>,
+) -> Response {
+    if let Err(resp) = require(&app, &headers, AdminPerm::EditRuleset) {
+        return *resp;
+    }
+    let source_yaml = body.source_yaml.trim();
+    if source_yaml.is_empty() || source_yaml.len() > 512 * 1024 {
+        return bad_request("RULE_SOURCE_INVALID");
+    }
+    let value: serde_yaml::Value = match serde_yaml::from_str(source_yaml) {
+        Ok(value) => value,
+        Err(err) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"reason": "RULE_YAML_SYNTAX", "detail": err.to_string()})),
+            )
+                .into_response();
+        }
+    };
+    let parsed = match from_yaml(source_yaml) {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            return (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Json(json!({"reason": "RULE_YAML_INVALID", "detail": format!("{err:?}")})),
+            )
+                .into_response();
+        }
+    };
+    let report = validation_report(&validate(&parsed, &[Level::L1, Level::L2]));
+    let blocks = match serde_json::to_value(&value) {
+        Ok(blocks) => blocks,
+        Err(err) => {
+            eprintln!("[admin] 规则源码转 JSON 失败：{err}");
+            return bad_request("RULE_SOURCE_INVALID");
+        }
+    };
+    Json(json!({
+        "blocks": blocks,
+        "rulesetId": parsed.ruleset_id,
+        "validation": report,
+    }))
+    .into_response()
+}
+
 async fn register_ruleset(
     State(app): State<std::sync::Arc<App>>,
     headers: HeaderMap,
@@ -2379,6 +2454,7 @@ async fn register_ruleset(
     // 避免每次粘贴源码都阻塞一次 200 局随机对局。
     let report = validation_report(&validate(&parsed, &[Level::L1, Level::L2]));
     if !report["ok"].as_bool().unwrap_or(false) {
+        crate::metrics::Metrics::inc(&crate::metrics::global().ruleset_validation_fail_total);
         let audit = app
             .admin
             .record_audit(

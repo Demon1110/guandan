@@ -140,6 +140,8 @@ pub struct RoomHost {
     closed: AtomicBool,
     /// 结束时刻（回收任务用）。
     closed_at: std::sync::Mutex<Option<Instant>>,
+    /// 客户端自报信息（`JoinRoom.clientVersion` / `clientPlatform`），导出回放时用。
+    client_reports: Mutex<HashMap<u8, (String, String)>>,
     /// 最后一次有人入座/重连/离开的时刻（空房回收用）。
     last_active: std::sync::Mutex<Instant>,
 }
@@ -215,6 +217,7 @@ impl RoomHost {
             round_start_ms: AtomicU64::new(0),
             closed: AtomicBool::new(false),
             closed_at: std::sync::Mutex::new(None),
+            client_reports: Mutex::new(HashMap::new()),
             last_active: std::sync::Mutex::new(Instant::now()),
         });
 
@@ -429,13 +432,45 @@ impl RoomHost {
             .any(|owner| owner == player_id)
     }
 
+    /// 记录入座客户端自报的版本与平台（§7.7 `client_summary.json`）。
+    pub async fn record_client(&self, seat: u8, client_version: &str, platform: &str) {
+        if seat >= SEATS {
+            return;
+        }
+        let mut reports = self.client_reports.lock().await;
+        reports.insert(
+            seat,
+            (client_version.trim().to_owned(), platform.trim().to_owned()),
+        );
+    }
+
     /// 导出一局的回放包（§7.7）。只允许房间结束后调用。
     pub async fn export_replay(&self) -> Result<crate::replay::ReplayPackage, ReplayExportError> {
         if !self.closed.load(Ordering::Relaxed) {
             return Err(ReplayExportError::NotFinished);
         }
         let room = self.room.lock().await;
-        crate::replay::build(&room).map_err(ReplayExportError::Build)
+        // 水位取服务端权威值：客户端最后确认到哪一步由回执/快照决定，不信客户端自报。
+        let (room_seq, seat_marks) = (
+            room.room_seq(),
+            (0..SEATS)
+                .map(|seat| room.seat_watermark(seat).unwrap_or(0))
+                .collect::<Vec<_>>(),
+        );
+        let reports = self.client_reports.lock().await;
+        let clients: Vec<crate::replay::ClientInfo> = (0..SEATS)
+            .map(|seat| {
+                let (version, platform) = reports.get(&seat).cloned().unwrap_or_default();
+                crate::replay::ClientInfo {
+                    seat,
+                    client_version: version,
+                    platform,
+                    last_room_seq: room_seq,
+                    last_seat_seq: seat_marks[seat as usize],
+                }
+            })
+            .collect();
+        crate::replay::build(&room, &clients).map_err(ReplayExportError::Build)
     }
 
     /// 挂上存档通道（`App` 启动时挂一次；不挂时结算不落库）。
@@ -549,6 +584,7 @@ impl RoomHost {
     pub async fn submit(&self, seat: u8, msg: pb::SubmitAction, now: u64) -> Vec<u8> {
         // 幂等检查 → 推进房间 → 回执入缓存全程串行，杜绝同 requestId 并发双执行。
         let _submit = self.submit_lock.lock().await;
+        let ack_started = Instant::now();
         let request_id = msg.request_id.clone();
         if request_id.is_empty() || request_id.len() > MAX_REQUEST_ID_LEN {
             // 超长 requestId 不进缓存，也不进业务：直接按非法动作回执。
@@ -656,6 +692,11 @@ impl RoomHost {
                             | RoomError::NotStarted => "TOO_LATE",
                             _ => REASON_ACTION_ILLEGAL,
                         };
+                        if reason == REASON_ACTION_ILLEGAL {
+                            crate::metrics::Metrics::inc(
+                                &crate::metrics::global().action_illegal_total,
+                            );
+                        }
                         events::action_ack_frame(
                             &request_id,
                             ack_seat_seq,
@@ -691,6 +732,7 @@ impl RoomHost {
                 },
             );
         }
+        crate::metrics::global().observe_action_ack_ms(ack_started.elapsed().as_millis() as u64);
         ack
     }
 
@@ -908,6 +950,9 @@ impl RoomHost {
     }
 
     async fn reject(&self, seat: u8, request_id: &str, reason: &str) -> Vec<u8> {
+        if reason == REASON_ACTION_ILLEGAL {
+            crate::metrics::Metrics::inc(&crate::metrics::global().action_illegal_total);
+        }
         let room = self.room.lock().await;
         events::action_ack_frame(
             request_id,

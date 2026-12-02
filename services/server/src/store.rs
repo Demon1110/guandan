@@ -193,6 +193,39 @@ pub enum DeadLetterRetryOutcome {
     Retried { round_no: u16 },
 }
 
+/// §6.6 对账报表（按表条数）。
+#[derive(Debug, Clone, Default, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReconciliationRow {
+    pub settlement_events: i64,
+    pub round_records: i64,
+    pub dead_letters_pending: i64,
+    /// `settlement_events - round_records - dead_letters_pending`，0 才算对上。
+    pub difference: i64,
+    pub balanced: bool,
+    pub generated_at_ms: u64,
+}
+
+impl ReconciliationRow {
+    /// 按三类条数算出差异；差异为 0 才 balanced（§6.6 只比条数）。
+    pub fn from_counts(
+        settlement_events: i64,
+        round_records: i64,
+        dead_letters_pending: i64,
+        generated_at_ms: u64,
+    ) -> Self {
+        let difference = settlement_events - round_records - dead_letters_pending;
+        Self {
+            settlement_events,
+            round_records,
+            dead_letters_pending,
+            difference,
+            balanced: difference == 0,
+            generated_at_ms,
+        }
+    }
+}
+
 /// 邀请码行（§5.8 `invite_code`）：一码一用、7 天有效，无批次字段。
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1080,6 +1113,35 @@ impl Store {
         })
     }
 
+    /// §6.6 每日对账：`round_record` 成功条数 + 未补写死信条数 = `settlement_event` 条数。
+    ///
+    /// 只比条数、不冻结任何写入；差异非 0 由告警层按 P1 上报。
+    pub async fn reconciliation_report(&self) -> Result<ReconciliationRow, sqlx::Error> {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let Some(pg) = &self.pg else {
+            // 不落库时三类表都不存在，0 = 0 = 0 属于“无数据可对”，不是“对上了”。
+            return Ok(ReconciliationRow::from_counts(0, 0, 0, now));
+        };
+        let row = sqlx::query(
+            "SELECT \
+             (SELECT count(*) FROM settlement_event) AS settlement_events, \
+             (SELECT count(*) FROM round_record) AS round_records, \
+             (SELECT count(*) FROM settlement_dead_letter WHERE resolved_at IS NULL) \
+                 AS dead_letters_pending",
+        )
+        .fetch_one(pg)
+        .await?;
+        Ok(ReconciliationRow::from_counts(
+            row.get::<i64, _>("settlement_events"),
+            row.get::<i64, _>("round_records"),
+            row.get::<i64, _>("dead_letters_pending"),
+            now,
+        ))
+    }
+
     /// 后台对局列表，按开始时间倒序。
     pub async fn admin_list_matches(
         &self,
@@ -1948,5 +2010,20 @@ mod tests {
     fn disabled_store_is_noop() {
         let store = Store::disabled();
         assert!(!store.enabled());
+    }
+
+    #[test]
+    fn reconciliation_balances_counts_and_reports_difference() {
+        let ok = ReconciliationRow::from_counts(10, 9, 1, 1);
+        assert_eq!(ok.difference, 0);
+        assert!(ok.balanced, "成功 9 + 待补死信 1 = 事件 10 应视为对上");
+
+        let missing = ReconciliationRow::from_counts(10, 8, 1, 1);
+        assert_eq!(missing.difference, 1);
+        assert!(!missing.balanced, "少一局必须报差异，不能四舍五入放过");
+
+        let duplicate = ReconciliationRow::from_counts(9, 10, 0, 1);
+        assert_eq!(duplicate.difference, -1);
+        assert!(!duplicate.balanced, "多写一局同样是差异");
     }
 }

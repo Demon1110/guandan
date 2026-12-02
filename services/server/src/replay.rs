@@ -20,11 +20,21 @@ pub struct ReplayPackage {
     pub verified: bool,
 }
 
+/// 客户端入座自报 + 服务端权威水位（`client_summary.json` 的一行）。
+#[derive(Clone, Debug, Default)]
+pub struct ClientInfo {
+    pub seat: u8,
+    pub client_version: String,
+    pub platform: String,
+    pub last_room_seq: u64,
+    pub last_seat_seq: u64,
+}
+
 /// 把房间的完整录制打成一个可离线复现的 zip。
 ///
 /// 只在房间结束后调用（`log` 已含整场动作）；重放失败不抛错，而是把
 /// `verified=false` 写进 manifest，方便排查包本身。
-pub fn build(room: &Room) -> Result<ReplayPackage, String> {
+pub fn build(room: &Room, clients: &[ClientInfo]) -> Result<ReplayPackage, String> {
     let log = room.log();
     let authoritative = room
         .state_hash()
@@ -43,6 +53,10 @@ pub fn build(room: &Room) -> Result<ReplayPackage, String> {
     }
 
     let verified = replay_error.is_none() && replay_hash == authoritative;
+    if !verified {
+        // §7.2：statehash 不一致即 P0，先记账，导出动作由调用方/告警联动完成。
+        crate::metrics::global().record_statehash_mismatch(room.match_id(), 0);
+    }
     let final_hash = hex(&authoritative);
     let steps = log.len();
 
@@ -76,14 +90,37 @@ pub fn build(room: &Room) -> Result<ReplayPackage, String> {
     });
 
     let client_summary = serde_json::json!({
-        "note": "客户端上报通道未接入；本包只含服务端录制",
-        "seats": (0..4).map(|seat| serde_json::json!({"seat": seat, "platform": "unknown", "lastSeatSeq": 0, "lastRoomSeq": 0})).collect::<Vec<_>>(),
+        "matchId": room.match_id(),
+        "seats": clients.iter().map(|client| serde_json::json!({
+            "seat": client.seat,
+            "clientVersion": client.client_version,
+            "platform": client.platform,
+            "lastRoomSeq": client.last_room_seq,
+            "lastSeatSeq": client.last_seat_seq,
+        })).collect::<Vec<_>>(),
     });
+
+    // 局内日志切片：只保留本局 trace（不含进程 stdout 的其它房间日志）。
+    let mut log_lines = vec![format!(
+        "match={} seed={} steps={} verified={}",
+        room.match_id(),
+        room.seed(),
+        steps,
+        verified
+    )];
+    for (index, ((room_seq, round_no, hash), _record)) in trace.iter().zip(log.iter()).enumerate() {
+        log_lines.push(format!(
+            "roomSeq={room_seq} roundNo={round_no} stateHash={} action={}",
+            hex(hash),
+            action_lines.get(index).map(String::as_str).unwrap_or("")
+        ));
+    }
 
     let bytes = zip_bytes(
         &manifest.to_string(),
         &action_lines,
         &hash_lines,
+        &log_lines.join("\n"),
         &client_summary.to_string(),
     )?;
     Ok(ReplayPackage {
@@ -123,6 +160,7 @@ fn zip_bytes(
     manifest: &str,
     actions: &[String],
     hashes: &[String],
+    logs: &str,
     client_summary: &str,
 ) -> Result<Vec<u8>, String> {
     let options = zip::write::SimpleFileOptions::default()
@@ -140,12 +178,7 @@ fn zip_bytes(
     put_entry(&mut writer, options, "manifest.json", manifest)?;
     put_entry(&mut writer, options, "actions.jsonl", &actions_body)?;
     put_entry(&mut writer, options, "hash_trace.jsonl", &hashes_body)?;
-    put_entry(
-        &mut writer,
-        options,
-        "logs.txt",
-        "本包只保留服务端录制；结构化日志经 stdout 输出，未按局切片。\n",
-    )?;
+    put_entry(&mut writer, options, "logs.txt", &format!("{logs}\n"))?;
     put_entry(&mut writer, options, "client_summary.json", client_summary)?;
     let cursor = writer
         .finish()
@@ -195,7 +228,17 @@ mod tests {
     #[test]
     fn package_has_all_files_and_verifies() {
         let room = short_room();
-        let pkg = build(&room).expect("导出失败");
+        let pkg = build(
+            &room,
+            &[ClientInfo {
+                seat: 0,
+                client_version: "1.2.3".to_owned(),
+                platform: "web".to_owned(),
+                last_room_seq: 9,
+                last_seat_seq: 1,
+            }],
+        )
+        .expect("导出失败");
         assert!(pkg.verified, "重放末态必须与权威一致");
         assert_eq!(pkg.steps, 1);
 
@@ -222,5 +265,24 @@ mod tests {
         assert_eq!(value["verified"], true);
         assert_eq!(value["seed"], 7);
         assert_eq!(value["finalStateHash"], pkg.final_hash);
+
+        let mut logs = String::new();
+        zip.by_name("logs.txt")
+            .unwrap()
+            .read_to_string(&mut logs)
+            .unwrap();
+        assert!(logs.contains("roomSeq="), "logs.txt 必须按局切片到 trace");
+        assert!(!logs.contains("未按局切片"), "占位文案必须已经删除");
+
+        let mut summary = String::new();
+        zip.by_name("client_summary.json")
+            .unwrap()
+            .read_to_string(&mut summary)
+            .unwrap();
+        let value: serde_json::Value = serde_json::from_str(&summary).unwrap();
+        assert_eq!(value["seats"][0]["clientVersion"], "1.2.3");
+        assert_eq!(value["seats"][0]["platform"], "web");
+        assert_eq!(value["seats"][0]["lastRoomSeq"], 9);
+        assert_eq!(value["seats"][0]["lastSeatSeq"], 1);
     }
 }

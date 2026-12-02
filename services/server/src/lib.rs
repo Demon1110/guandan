@@ -13,10 +13,12 @@
 
 pub mod admin;
 pub mod auth;
+pub mod compliance;
 pub mod config;
 pub mod events;
 pub mod host;
 pub mod lobby;
+pub mod metrics;
 pub mod replay;
 pub mod sms;
 pub mod store;
@@ -608,6 +610,7 @@ impl App {
             .route("/api/auth/register", post(auth_register))
             .route("/api/auth/login", post(auth_login))
             .route("/api/auth/invite", post(auth_invite_login))
+            .route("/api/compliance/status", get(compliance::status))
             .route("/api/auth/logout", post(auth_logout))
             .route("/api/auth/refresh", post(auth_refresh))
             .route("/api/profile", get(profile))
@@ -615,6 +618,7 @@ impl App {
             .route("/api/leaderboard", get(leaderboard))
             .route("/api/games", get(games))
             .route("/api/replays/{match_id}", get(replay_package))
+            .route("/metrics", get(metrics_endpoint))
             .route("/ws", get(ws_upgrade))
             .merge(admin::router())
             // 联机大厅是独立静态页（apps/web/online.html），本机/内网分开部署时需要跨源。
@@ -631,7 +635,7 @@ impl App {
     /// - 开了强制鉴权却没带：401。
     ///
     /// `Err` 装箱：`Response` 超过 128 字节，直接塞进 `Result` 会被 clippy 判大错误体。
-    fn authenticate(
+    pub(crate) fn authenticate(
         &self,
         headers: &HeaderMap,
     ) -> Result<Option<String>, Box<axum::response::Response>> {
@@ -1743,6 +1747,32 @@ async fn leaderboard(
 /// `GET /api/replays/{matchId}`（§5.15）：只对已结束房间、且调用者是该桌玩家的请求返回回放包。
 ///
 /// 包内含他人手牌，属敏感数据，所以不认匿名请求；不是本桌玩家一律 403。
+/// `GET /metrics`：Prometheus 文本格式。配置了 `GF_METRICS_TOKEN` 时要求 Bearer。
+async fn metrics_endpoint(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+) -> axum::response::Response {
+    let expected = app.cfg.metrics_token.trim();
+    if !expected.is_empty() {
+        let given = headers
+            .get(axum::http::header::AUTHORIZATION)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.strip_prefix("Bearer "));
+        if given != Some(expected) {
+            return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
+        }
+    }
+    let active = app.rooms.read().await.len();
+    (
+        [(
+            axum::http::header::CONTENT_TYPE,
+            "text/plain; version=0.0.4; charset=utf-8",
+        )],
+        metrics::global().render(active),
+    )
+        .into_response()
+}
+
 async fn replay_package(
     State(app): State<Arc<App>>,
     Path(match_id): Path<String>,
@@ -1999,6 +2029,12 @@ async fn session(app: Arc<App>, socket: WebSocket, owner: Option<String>) {
                     .await
                 {
                     Ok(ticket) => {
+                        room.record_client(
+                            ticket.seat,
+                            &join.client_version,
+                            &join.client_platform,
+                        )
+                        .await;
                         let _ = tx
                             .send(events::join_ack_frame(
                                 &join.match_id,

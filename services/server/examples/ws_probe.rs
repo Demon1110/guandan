@@ -23,6 +23,7 @@ async fn main() {
         seat: None,
         seat_token: String::new(),
         client_version: "0.1.0".to_owned(),
+        client_platform: "web".to_owned(),
     };
     socket
         .send(Message::Binary(

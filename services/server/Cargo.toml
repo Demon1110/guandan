@@ -20,6 +20,7 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time",
 prost = "0.13"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+serde_yaml = "0.9"
 toml = "0.8"
 futures-util = "0.3"
 # 短信真实通道：阻塞客户端只在独立线程里用，绝不在 tokio 运行时里阻塞。

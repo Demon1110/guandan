@@ -13,6 +13,10 @@ pub struct JoinRoom {
     /// 续座时带回 JoinAck.seat_token；新座位留空。匿名座位凭它证明是本人。
     #[prost(string, tag = "4")]
     pub seat_token: ::prost::alloc::string::String,
+    /// 客户端平台标识（`web` / `desktop` / `android` / `ios`），只进回放包 client_summary，
+    /// 不参与任何判定。M3 新增，缺省为空串（老客户端兼容）。
+    #[prost(string, tag = "5")]
+    pub client_platform: ::prost::alloc::string::String,
 }
 /// S→C 入座响应（§5.9 行 712）。成功与 RS_SEAT_TAKEN 都走本帧。
 #[derive(Clone, PartialEq, ::prost::Message)]
